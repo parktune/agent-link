@@ -14,7 +14,8 @@ import sys
 import time
 import uuid
 
-from .box import REPO_ROOT, Box, Stopped, default_box_root, read_unread, wait_for_mail, watch_enabled
+from .box import (REPO_ROOT, Box, Stopped, default_box_root, note_handed_over, read_unread, recover_lost, wait_for_mail,
+                  watch_enabled)
 from .client import SpokeClient
 from .endpoint import relay
 from .hub import CONNECT_TIMEOUT, Hub, HubStore, SSHTransport, close_process, handshake, hub_identity, transport_for
@@ -495,6 +496,7 @@ def claude_hook_watch(socket_path=None, wait_registration=60, interval=2.0):
         box = Path(agent['box'])
         if not watch_enabled(box):
             return 0
+        recover_lost(box)  # what the last hook handed over but the session never took in is unread again
         try:
             count, other = wait_for_mail(box, interval, new_only=True, deadline=renew_at)
             break
@@ -506,7 +508,7 @@ def claude_hook_watch(socket_path=None, wait_registration=60, interval=2.0):
             return 0
     if other:
         return 0
-    print(hook_wake_text(box) if count else RENEW_TEXT, file=sys.stderr, flush=True)
+    print(hook_wake_text(box, hook.get('transcript_path')) if count else RENEW_TEXT, file=sys.stderr, flush=True)
     return 2
 
 
@@ -517,7 +519,7 @@ RENEW_TEXT = ('agent-link: no new message. The mailbox watch reached its time li
 HOOK_MESSAGES, HOOK_CHARS = 5, 4000  # what the wake-up text carries; the rest stays for check_box
 
 
-def hook_wake_text(box):
+def hook_wake_text(box, transcript=None):
     """The wake-up text: the new messages themselves, so the session needs no check_box call.
 
     Up to HOOK_MESSAGES messages are moved to read/ and included in full; a longer message is cut and left
@@ -525,6 +527,7 @@ def hook_wake_text(box):
     """
     from .inject import codex_envelope
     messages = read_unread(box, HOOK_MESSAGES, keep=lambda m: len(m.get('content', '')) > HOOK_CHARS)
+    note_handed_over(box, [m for m in messages if len(m.get('content', '')) <= HOOK_CHARS], transcript)
     left = len(list(Path(box).glob('*.md')))
     blocks = []
     for message in messages:

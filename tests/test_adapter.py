@@ -705,3 +705,41 @@ class MailboxTidyTests(unittest.TestCase):
             self.assertLessEqual(path.stat().st_size, 100 + 60)
             self.assertTrue(Path(root, 'hub.log.1').exists())
             self.assertEqual(sorted(p.name for p in Path(root).iterdir()), ['hub.log', 'hub.log.1'])
+
+
+class HookHandoverTests(unittest.TestCase):
+    def test_messages_the_session_never_took_in_become_unread_again(self):
+        from agent_link import cli
+        from agent_link.box import Box, recover_lost
+        with tempfile.TemporaryDirectory() as root:
+            box = Box(Path(root, 'box'))
+            transcript = Path(root, 'session.jsonl')
+            transcript.write_text('{"type":"user"}\n')
+            for ident in ('01aaa00000001', '01aaa00000002'):
+                box.put({'id': ident, 'from': 'gpu1:claude:a', 'to': 'gpu1:claude:head', 'type': 'request',
+                         'in_reply_to': '', 'hops': 0, 'created_at': '2026-12-04T00:42:31Z', 'content': 'hi'})
+            folder = box.folder('gpu1:claude:head')
+            names = sorted(p.name for p in folder.glob('*.md'))
+            (folder.parent / 'watch.seen').write_text(''.join(f'{n}\n' for n in names))
+            cli.hook_wake_text(folder, str(transcript))
+            self.assertEqual(list(folder.glob('*.md')), [])
+            # Claude Code queued only the first into the session (the process was stopped before the second).
+            with transcript.open('a') as handle:
+                handle.write('{"type":"queue-operation","content":"... (message_id 01aaa00000001) ..."}\n')
+            self.assertEqual(recover_lost(folder), [names[1]])
+            self.assertEqual([p.name for p in folder.glob('*.md')], [names[1]])
+            self.assertEqual((folder.parent / 'watch.seen').read_text(), f'{names[0]}\n')  # wakes for it again
+            self.assertFalse((folder.parent / 'watch.pending').exists())
+            self.assertEqual(recover_lost(folder), [])  # checked once
+
+    def test_without_a_transcript_nothing_is_put_back(self):
+        from agent_link import cli
+        from agent_link.box import Box, recover_lost
+        with tempfile.TemporaryDirectory() as root:
+            box = Box(Path(root, 'box'))
+            box.put({'id': '01bbb', 'from': 'gpu1:claude:a', 'to': 'gpu1:claude:head', 'type': 'request',
+                     'in_reply_to': '', 'hops': 0, 'created_at': '2026-12-04T00:42:31Z', 'content': 'hi'})
+            folder = box.folder('gpu1:claude:head')
+            cli.hook_wake_text(folder, None)
+            self.assertEqual(recover_lost(folder), [])
+            self.assertEqual(list(folder.glob('*.md')), [])

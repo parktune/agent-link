@@ -4,9 +4,11 @@ Used when a message cannot be pushed into an open session: the session is closed
 available for it, or the push failed. Layout: <root>/<tool>-<name>/received/[read/]<file>.md, plus
 <root>/<tool>-<name>/watch.pid while a session waits for mail with `agent-link wait-box`,
 <root>/<tool>-<name>/watch.off when the user turned that watch off, and <root>/<tool>-<name>/watch.seen
-with the unread files the Claude hook already woke the session for. A folder no registered session uses gets
+with the unread files the Claude hook already woke the session for, and <root>/<tool>-<name>/watch.pending with
+the messages it last handed over, until the next hook confirms they reached the session. A folder no registered session uses gets
 <root>/<tool>-<name>/unregistered (see Box.tidy).
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -140,6 +142,57 @@ def watch_files(folder):
 
 def _seen_file(folder):
     return Path(folder).parent / 'watch.seen'
+
+
+def note_handed_over(folder, messages, transcript):
+    """Remember the messages the Claude hook just handed to its session (moved to read/ already), with where the
+    session's transcript ended, so the next hook can check that they reached it (see recover_lost)."""
+    try:
+        offset = os.path.getsize(transcript) if transcript else None
+    except OSError:
+        offset = None
+    if offset is None:
+        return
+    pending = {'transcript': str(transcript), 'offset': offset,
+               'messages': [{'id': m['id'], 'file': Path(m['file']).name} for m in messages if m.get('id')]}
+    _pending_file(folder).write_text(json.dumps(pending))
+
+
+def recover_lost(folder):
+    """Put back as unread the messages the last hook handed over that never reached the session.
+
+    The hook moves messages to read/ and exits 2, and Claude Code then queues its text into the session, which
+    the transcript records with the message IDs. A Claude process that is stopped (Ctrl+Z) or gone when the hook
+    exits never takes it in. Returns the file names put back.
+    """
+    path = _pending_file(folder)
+    try:
+        pending = json.loads(path.read_text())
+        with open(pending['transcript'], 'rb') as handle:
+            handle.seek(int(pending.get('offset') or 0))
+            text = handle.read().decode(errors='replace')
+    except (OSError, ValueError, KeyError, TypeError):
+        path.unlink(missing_ok=True)  # nothing to check against: as before, count it as delivered
+        return []
+    folder, restored = Path(folder), []
+    for message in pending.get('messages') or []:
+        source = folder / 'read' / str(message.get('file', ''))
+        if str(message.get('id', '')) not in text and source.name.endswith('.md') and source.is_file():
+            os.replace(source, folder / source.name)
+            restored.append(source.name)
+    path.unlink(missing_ok=True)
+    if restored:
+        seen_file = _seen_file(folder)
+        try:
+            seen = set(seen_file.read_text().split()) - set(restored)
+            seen_file.write_text(''.join(f'{name}\n' for name in sorted(seen)))
+        except OSError:
+            pass
+    return restored
+
+
+def _pending_file(folder):
+    return Path(folder).parent / 'watch.pending'
 
 
 def _unread(folder):
