@@ -18,7 +18,7 @@ from .client import SpokeClient
 from .inject import (CLAUDE_INSTRUCTIONS, CodexQueue, channel_notification, claude_channel_enabled, claude_channel_policy,
                      claude_launch_args, claude_restart_argv, codex_envelope)
 from .protocol import NAME, ProtocolError
-from .sessions import TitleTracker, claude_ancestors, codex_session_name
+from .sessions import TitleTracker, claude_ancestors, claude_lost_continuations, codex_session_name
 from .state import default_socket
 
 CODEX_INSTRUCTIONS = (
@@ -55,7 +55,7 @@ class Adapter:
         self.titles = None  # TitleTracker of this session's /rename name
         self.followed = None  # the /rename name the registration last followed (None: follow the current one)
         self.rename_error = None
-        self.continues = []  # earlier IDs of this session (Claude continuations), so it takes over their registration
+        self.continues = []  # other IDs of this session (Claude continuations), so it takes over their registration
 
     # ---- push -------------------------------------------------------------------------------
     def push_status(self):
@@ -110,8 +110,11 @@ class Adapter:
                 self.registration = {'name': found['name']}
         if self.registration is None and self.tool == 'claude' and self.session_id and not self.withdrawn:
             # Claude Code moved this session to a new ID (it went to the background): carry on the registration
-            # of the session it continues, name and mailbox included.
+            # of the session it continues, name and mailbox included. The other way round too: a new ID that never
+            # got a transcript cannot be opened again, so the session it came from takes its registration back.
             self.continues = await asyncio.to_thread(claude_ancestors, self.session_id)
+            self.continues += [lost for lost in await asyncio.to_thread(claude_lost_continuations, self.session_id)
+                               if lost not in self.continues]
             for earlier in self.continues:
                 found = (await self.client.request('lookup', session_id=earlier)).get('agent')
                 if found and found['tool'] == self.tool:

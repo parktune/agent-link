@@ -647,6 +647,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog='agent-link', description='agent-link: the hub on the local PC (agent-link hub ...) '
                                      'and the daemon on each server')
     opening = parser.add_mutually_exclusive_group()
+    opening.add_argument('--register', metavar='NAME', help='Same as `agent-link claude register NAME`')
     opening.add_argument('--resume', nargs='?', const='', metavar='SESSION', help='Same as `agent-link claude --resume`')
     opening.add_argument('--continue', dest='continue_', action='store_true', help='Same as `agent-link claude --continue`')
     commands = parser.add_subparsers(dest='command')
@@ -654,8 +655,10 @@ def build_parser():
         session = commands.add_parser(tool, help=f'Open {tool} registered with agent-link: register NAME | '
                                                  f'resume [SESSION] | {latest}. Arguments after -- go to {tool}.')
         session.add_argument('words', nargs='*', metavar=f'register NAME | resume [SESSION] | {latest}',
-                             help='register NAME starts a new session with that name; SESSION is the /rename name or '
-                                  'the session ID; resume without one opens the picker')
+                             help='register NAME starts a new session with that name; SESSION is the name the session '
+                                  'is registered under, its /rename name or the session ID; resume without one opens '
+                                  'the picker. --register NAME and --resume [SESSION] do the same')
+        session.add_argument('--register', metavar='NAME')
         session.add_argument('--resume', nargs='?', const='', metavar='SESSION')
         session.add_argument('--continue', '--last', dest='continue_', action='store_true',
                              help="This folder's most recent conversation")
@@ -921,10 +924,52 @@ def say_err(text):
     print(f'agent-link: {text}', file=sys.stderr, flush=True)
 
 
+def registered_here(tool):
+    """Sessions of `tool` registered on this machine, as its hub or daemon lists them ([] when none runs)."""
+    if not service.alive():
+        return []
+    try:
+        info = asyncio.run(ask(default_socket(), 'status'))
+    except (SystemExit, ProtocolError):
+        return []
+    return [a for a in info.get('agents') or [] if a.get('tool') == tool and a.get('host') == info.get('host')]
+
+
+def find_session(tool, target, find, title_of):
+    """Sessions that `resume TARGET` may open, newest first.
+
+    The name a session is registered under comes first: Claude Code or Codex may show that session under
+    another title by now (a background job keeps its own name when another conversation is resumed in it, and
+    writes that name into the conversation), and then no session is titled TARGET any more. After that the
+    sessions titled TARGET (or with that ID), without those registered under another name: they belong to it.
+    """
+    what = 'Claude' if tool == 'claude' else 'Codex'
+    registered = [a for a in registered_here(tool) if a.get('session_id')]
+    owner = next((a for a in registered if target in (a.get('name'), a.get('id'))), None)
+    if owner:
+        found = [s for s in find(owner['session_id']) if owner['session_id'] in (s['id'], s.get('continued_from'))]
+        if found:
+            title = title_of(found[0]['id'])
+            if title and title != owner['name']:
+                say_err(f'{owner["id"]} is session {found[0]["id"]}, which {what} now shows as "{title}" '
+                        f'(/rename {owner["name"]} in the session gives it its name back)')
+            return found[:1]
+    found = find(target)
+    other = {a['session_id']: a for a in registered if a is not owner}
+    kept = [s for s in found if s['id'] not in other or target in (s['id'], s.get('continued_from'))]
+    for session in found:
+        if session not in kept:
+            say_err(f'{what} shows session {session["id"]} as "{target}" too, but it is registered as '
+                    f'{other[session["id"]]["id"]}: open it with `agent-link {tool} resume {other[session["id"]]["name"]}`')
+    if found and not kept:
+        raise SystemExit(f'No other {what} session is named "{target}".')
+    return kept
+
+
 def pick_session(found, what, target):
     if not found:
-        raise SystemExit(f'No {what} session named "{target}" (the name given with /rename, or a session ID). '
-                         f'Run `agent-link {what.lower()} resume` to pick one.')
+        raise SystemExit(f'No {what} session named "{target}" (the name it is registered under, the name given '
+                         f'with /rename, or a session ID). Run `agent-link {what.lower()} resume` to pick one.')
     for other in found[1:]:
         say_err(f'also named "{target}": {other["id"]} in {other["cwd"] or "?"}; opening the most recent one')
     session = found[0]
@@ -949,7 +994,7 @@ def open_claude(action=None, target=None, extra=()):
     latest conversation) or None (a new session).
     """
     from .inject import claude_channel_policy
-    from .sessions import claude_background_sessions, find_claude_sessions
+    from .sessions import claude_background_sessions, claude_session_name, find_claude_sessions
     if not shutil.which('claude'):
         raise SystemExit('claude (Claude Code) is not on PATH')
     picker = action == 'resume' and not target
@@ -962,7 +1007,7 @@ def open_claude(action=None, target=None, extra=()):
         mode = ['--continue']
     elif action == 'resume' and target:
         renamed = {}
-        found = find_claude_sessions(target, renamed=renamed)
+        found = find_session('claude', target, lambda name: find_claude_sessions(name, renamed=renamed), claude_session_name)
         if not found and renamed:
             raise SystemExit('; '.join(f'the Claude session once named "{target}" ({sid}) is now named "{now}": '
                                        f'run `agent-link claude resume {now}`' for sid, now in renamed.items()))
@@ -998,7 +1043,7 @@ def open_codex(action=None, target=None, extra=()):
 
     Codex passes only some environment to MCP servers, so the registration hints go in as config overrides.
     """
-    from .sessions import find_codex_sessions, latest_codex_session
+    from .sessions import codex_session_name, find_codex_sessions, latest_codex_session
     if not shutil.which('codex'):
         raise SystemExit('codex is not on PATH')
     session, name = None, '1'
@@ -1011,7 +1056,7 @@ def open_codex(action=None, target=None, extra=()):
             raise SystemExit(str(error)) from None
         say_err(f'created Codex session "{target}" ({session["id"]})')
     elif action == 'resume' and target:
-        session = pick_session(find_codex_sessions(target), 'Codex', target)
+        session = pick_session(find_session('codex', target, find_codex_sessions, codex_session_name), 'Codex', target)
     elif action == 'continue':
         session = latest_codex_session(os.getcwd())
         if not session:
@@ -1037,10 +1082,15 @@ SESSION_ACTIONS = {'resume': 'resume', 'continue': 'continue', 'last': 'continue
 
 
 def session_action(parser, args):
-    """`register NAME`, `resume [SESSION]`, `continue`/`last`, or --resume/--continue/--last: (action, target)."""
-    action = 'resume' if args.resume is not None else 'continue' if args.continue_ else None
-    target = args.resume or None
+    """`register NAME`, `resume [SESSION]`, `continue`/`last`, or the same words as options: (action, target)."""
     words = list(getattr(args, 'words', None) or [])
+    register = getattr(args, 'register', None)
+    if (register is not None) + (args.resume is not None) + bool(args.continue_) + bool(words) > 1:
+        parser.error('use one of: register NAME | resume [SESSION] | continue (codex: last)')
+    action = 'register' if register is not None else 'resume' if args.resume is not None else 'continue' if args.continue_ else None
+    target = register or args.resume or None
+    if action == 'register' and not target:
+        parser.error('use: --register NAME (the name of the new session)')
     if words:
         if words[0] not in SESSION_ACTIONS or len(words) > 2 or (len(words) == 2 and words[0] not in ('resume', 'register')):
             parser.error('use: register NAME | resume [SESSION] | continue (codex: last)')
@@ -1059,16 +1109,10 @@ def check_new_name(tool, name, sessions):
     if sessions:
         raise SystemExit(f'a {tool} session named "{name}" already exists; open it with '
                          f'`agent-link {tool} resume {name}`')
-    if service.alive():
-        try:  # only this machine counts: another host may use the same name
-            info = asyncio.run(ask(default_socket(), 'status'))
-            here, agents = info.get('host'), asyncio.run(ask(default_socket(), 'list')).get('agents', [])
-        except (SystemExit, ProtocolError):
-            here, agents = None, []
-        taken = [a['id'] for a in agents if a.get('tool') == tool and a.get('name') == name and a.get('host') == here]
-        if taken:
-            raise SystemExit(f'"{name}" is already registered by {taken[0]}; open it with '
-                             f'`agent-link {tool} resume {name}`, or pick another name')
+    taken = [a['id'] for a in registered_here(tool) if a.get('name') == name]  # another host may use the same name
+    if taken:
+        raise SystemExit(f'"{name}" is already registered by {taken[0]}; open it with '
+                         f'`agent-link {tool} resume {name}`, or pick another name')
 
 
 def agent_link(argv=None):
@@ -1081,14 +1125,14 @@ def agent_link(argv=None):
     if args.command in ('claude', 'codex'):
         action, target = session_action(parser, args)
         return (open_claude if args.command == 'claude' else open_codex)(action, target, passthrough)
-    if args.resume is not None or args.continue_:  # shorthand for `agent-link claude ...`
+    if args.register is not None or args.resume is not None or args.continue_:  # shorthand for `agent-link claude ...`
         if args.command:
-            parser.error('--resume/--continue cannot be combined with a subcommand')
+            parser.error('--register/--resume/--continue cannot be combined with a subcommand')
         return open_claude(*session_action(parser, args), passthrough)
     if passthrough:
         parser.error('arguments after -- are only for agent-link claude|codex')
     if not args.command:
-        parser.error('choose a command (e.g. status, up, hub ...) or --resume SESSION')
+        parser.error('choose a command (e.g. status, up, hub ...), --register NAME or --resume SESSION')
     if args.command == 'status':
         return show_status(args.socket or default_socket(), args.json)
     if args.command == 'update':

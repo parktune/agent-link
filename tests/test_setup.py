@@ -441,6 +441,65 @@ class ResumeTests(unittest.TestCase):
         result, _ = self.run_cli('claude', 'register')
         self.assertIn('register NAME', result.stderr)
 
+    def test_register_as_an_option_like_resume(self):
+        for number, argv in enumerate((('--register',), ('claude', '--register'))):
+            result, ran = self.run_cli(*argv, f'head-{number}', '--', '--model', 'opus')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((ran['tool'], ran['argv'][ran['argv'].index('--name') + 1], ran['register']),
+                             ('claude', f'head-{number}', f'head-{number}'))
+        for argv in (('claude', '--register'), ('claude', '--register', 'a', '--resume', 'b'),
+                     ('claude', 'resume', 'a', '--register', 'b'), ('--register', 'a', '--resume', 'b'),
+                     ('--register', 'a', 'status')):
+            result, ran = self.run_cli(*argv)
+            self.assertEqual((result.returncode, ran), (2, None), argv)
+
+    def registered(self, name, session_id, tool='claude'):
+        """A daemon in this test's state folder with one closed session registered under `name`."""
+        import asyncio
+        from agent_link.client import SpokeClient
+        env = {**os.environ, 'AGENT_HUB_STATE': str(self.root / 'state'), 'AGENT_HUB_BOX': str(self.root / 'box')}
+        cli = [sys.executable, '-m', 'agent_link']
+        if not (self.root / 'state' / 'agent-link.sock').exists():
+            subprocess.run([*cli, 'up', '--host-name', 'gpu-server-1'], env=env, capture_output=True, timeout=30, check=True)
+            pid = json.loads(subprocess.run([*cli, 'status', '--json'], env=env, capture_output=True, text=True,
+                                            timeout=30, check=True).stdout)['pid']
+            self.addCleanup(lambda: (os.kill(pid, signal.SIGTERM), time.sleep(0.2)))
+
+        async def register():
+            client = SpokeClient(self.root / 'state' / 'agent-link.sock')
+            await client.connect()
+            try:
+                await client.request('register', tool=tool, name=name, cwd=str(self.work), session_id=session_id,
+                                     delivery='box')
+            finally:
+                await client.close()
+        asyncio.run(register())
+
+    def test_resume_opens_the_session_registered_under_the_name_whatever_its_title_is_now(self):
+        # A background job named boss was given the worker conversation: Claude Code wrote "boss" into it.
+        worker, boss = '11111111-0000-0000-0000-00000000000a', '22222222-0000-0000-0000-00000000000b'
+        self.transcript(worker, 'boss', self.work).touch()
+        self.registered('worker', worker)
+        result, ran = self.run_cli('claude', 'register', 'worker')
+        self.assertEqual((result.returncode, ran), (1, None))
+        self.assertIn('already registered by gpu-server-1:claude:worker', result.stderr)
+        for target in ('worker', 'gpu-server-1:claude:worker', worker):
+            result, ran = self.run_cli('claude', 'resume', target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(ran['argv'][-2:], ['--resume', worker], target)
+        result, ran = self.run_cli('claude', 'resume', 'worker')
+        self.assertIn('now shows as "boss"', result.stderr)
+        # "boss" is not that session's name for agent-link, even though Claude Code shows it so.
+        result, ran = self.run_cli('claude', 'resume', 'boss')
+        self.assertEqual((result.returncode, ran), (1, None))
+        self.assertIn('agent-link claude resume worker', result.stderr)
+        past = time.time() - 3600
+        os.utime(self.transcript(boss, 'boss', self.work), (past, past))  # the real boss, older than the other
+        result, ran = self.run_cli('claude', 'resume', 'boss')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(ran['argv'][-2:], ['--resume', boss])
+        self.assertIn('registered as gpu-server-1:claude:worker', result.stderr)
+
     def codex_thread(self, thread, title, cwd):
         rollout = self.root / 'codex/sessions/2026/11/02' / f'rollout-2026-11-02T10-00-00-{thread}.jsonl'
         rollout.parent.mkdir(parents=True, exist_ok=True)

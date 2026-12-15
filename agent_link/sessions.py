@@ -190,6 +190,27 @@ def claude_ancestors(session_id, config_dir=None, limit=20):
     return chain
 
 
+def claude_lost_continuations(session_id, config_dir=None):
+    """Session IDs this Claude session was continued in that never got a transcript, so nothing can open them.
+
+    Claude Code gives a session a new ID when it goes to the background. When another conversation is resumed
+    in that background job before the new ID has a turn, the ID stays an empty end; a registration that moved to
+    it would keep the name away from the session it came from.
+    """
+    if not session_id or not SESSION_ID.fullmatch(session_id):
+        return []
+    root = Path(config_dir or os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'projects'
+    path = _claude_transcript_path(root, session_id)
+    data = _transcript(path, [b'"continued-in"']) if path else None
+    if data is None:
+        return []
+    try:
+        targets = _claude_continued_in(data)
+    finally:
+        data.close()
+    return [t for t in dict.fromkeys(targets) if SESSION_ID.fullmatch(t) and not _claude_transcript_path(root, t)]
+
+
 def _claude_entry(path):
     data = _transcript(path, [])
     if data is None:

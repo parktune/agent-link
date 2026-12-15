@@ -578,6 +578,58 @@ class SessionNameTests(Environment):
             del os.environ['CLAUDE_CODE_SESSION_ID'], os.environ['CLAUDE_CONFIG_DIR']
 
 
+    async def test_a_session_takes_its_registration_back_from_an_id_that_never_got_a_transcript(self):
+        # The session went to the background (new ID), the job was then used for another conversation, and the
+        # user opened the session again under its own ID: the registration sits on an ID nothing can open.
+        await self.server('gpu1')
+        first, lost = '11111111-0000-0000-0000-00000000000a', '11111111-0000-0000-0000-00000000000b'
+        self.write(self.root / 'claude/projects/p' / f'{first}.jsonl', [
+            {'type': 'custom-title', 'customTitle': 'worker'},
+            {'type': 'continued-in', 'continuedInSessionId': lost}])
+        os.environ['CLAUDE_CONFIG_DIR'] = str(self.root / 'claude')
+        spoke = self.spokes['gpu1']
+        try:
+            job = await self.session('gpu1', 'claude', 'worker', delivery='box', session_id=lost)
+            peer = await self.session('gpu1', 'claude', 'peer')
+            with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': first, 'AGENT_LINK_REGISTER': '1'}):
+                back = Adapter('claude', self.root / 'gpu1/s.sock', channel=False)
+            task = asyncio.create_task(back.run())
+            await until(lambda: back.client.connected)
+            await asyncio.sleep(0.3)
+            self.assertIsNone(back.identity)  # the job still holds the name: an open session keeps it
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await back.client.close()
+
+            await job.stop()
+            await until(lambda: spoke.agents['gpu1:claude:worker'].conn is None)
+            await peer.send('worker', 'while it was closed')
+            with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': first}):
+                back = Adapter('claude', self.root / 'gpu1/s.sock', channel=False)
+            task = asyncio.create_task(back.run())
+            await until(lambda: back.identity is not None)
+            self.assertEqual(back.whoami()['id'], 'gpu1:claude:worker')
+            self.assertEqual(spoke.lookup(first)['name'], 'worker')
+            self.assertIsNone(spoke.lookup(lost))
+            self.assertEqual([m['content'] for m in (await back.call('check_box', {}))['messages']], ['while it was closed'])
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await back.client.close()
+        finally:
+            del os.environ['CLAUDE_CONFIG_DIR']
+
+    def test_lost_continuations_are_the_ids_without_a_transcript(self):
+        from agent_link.sessions import claude_lost_continuations
+        first, kept, lost = ('11111111-0000-0000-0000-00000000000' + c for c in 'abc')
+        self.write(self.root / 'claude/projects/p' / f'{first}.jsonl', [
+            {'type': 'custom-title', 'customTitle': 'worker'},
+            {'type': 'continued-in', 'continuedInSessionId': kept},
+            {'type': 'continued-in', 'continuedInSessionId': lost}])
+        self.write(self.root / 'claude/projects/p' / f'{kept}.jsonl', [{'type': 'custom-title', 'customTitle': 'worker'}])
+        self.assertEqual(claude_lost_continuations(first, self.root / 'claude'), [lost])
+        self.assertEqual(claude_lost_continuations(kept, self.root / 'claude'), [])
+        self.assertEqual(claude_lost_continuations('no-such-session', self.root / 'claude'), [])
+
     async def test_a_continued_session_takes_over_the_closed_registration(self):
         await self.server('gpu1')
         first, second = '11111111-0000-0000-0000-00000000000a', '11111111-0000-0000-0000-00000000000b'
