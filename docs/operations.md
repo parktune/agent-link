@@ -12,7 +12,7 @@ git clone https://github.com/parktune/agent-link.git && cd agent-link && ./setup
 
 1. Python 3.11 이상으로 `.venv`를 만든다. python3.13 → 3.12 → 3.11 → python3 순으로 찾고, 없으면 uv가 있을 때 3.12를 받는다.
 2. `pip install -e .`
-3. `scripts/install.py --replace`로 `/agent-link` 스킬을 `~/.claude/skills`, `~/.codex/skills`에 복사하고 `claude mcp add --scope user`·`codex mcp add`로 MCP 서버를 등록한다. 0.5~0.7이 설치한 agent-link 플러그인과 marketplace, 0.2의 `agent_link_security` MCP 서버가 남아 있으면 지운다.
+3. `scripts/install.py --replace`로 `/agent-link` 스킬을 `~/.claude/skills`, `~/.codex/skills`에 복사하고 `claude mcp add --scope user`·`codex mcp add`로 MCP 서버를 등록한다. 0.5~0.7이 설치한 agent-link 플러그인과 marketplace, 0.2의 `agent_link_security` MCP 서버가 남아 있으면 지운다. `claude`·`codex` 명령은 PATH에 없으면 `~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`, `~/bin`, `~/.nvm/versions/node/*/bin`에서도 찾는다(0.15.2). 허브 PC의 `agent-link update`는 서버에서 `setup.sh`를 비대화형 SSH 셸로 실행하는데, 그 셸의 PATH에는 보통 이 폴더들이 없어서 그 전에는 서버의 스킬·MCP 등록·hook 갱신이 통째로 건너뛰어졌다. 명령을 끝내 못 찾아도 `~/.claude`(`~/.codex`)가 있으면 스킬과 hook은 갱신하고, MCP 등록만 남겨 두었다고 `note:`로 알린다. `agent-link update`는 서버가 낸 `note:` 줄을 그 서버 결과 아래에 보여 준다.
 4. `~/.local/bin`에 `agent-link hub`, `agent-link`를 링크한다.
 
 ## 2. 서버 연결 (`agent-link hub discover` 또는 `agent-link hub add-host <alias>`)

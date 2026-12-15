@@ -871,7 +871,8 @@ def update_server(record, dry_run=False):
         return 'failed: ' + (explain_ssh_failure(result.stderr) if result.returncode == 255 else
                              tail(result.stderr or result.stdout, 3).replace('\n', ' | '))
     versions = [line.split()[1] for line in result.stdout.splitlines() if line.startswith('version ')]
-    return f'updated to {versions[-1]}' if versions else 'updated'
+    notes = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith('note:')]
+    return '\n  '.join([f'updated to {versions[-1]}' if versions else 'updated', *notes])
 
 
 def run_update(args):

@@ -20,6 +20,18 @@ SKILL = REPO / 'skills' / 'agent-link'
 MCP = Path(sys.executable).with_name('agent-link-mcp')
 PLUGIN = 'agent-link@agent-link'
 HOMES = {'claude': Path.home() / '.claude', 'codex': Path.home() / '.codex'}
+# Where the CLIs usually live. A non-interactive SSH shell (`agent-link update` on the hub's PC runs setup.sh
+# on each server that way) often has none of them on PATH, and the install would skip Claude Code and Codex.
+CLI_FOLDERS = ('.local/bin', '.claude/local', '.npm-global/bin', 'bin', '.nvm/versions/node/*/bin')
+
+
+def extend_path(home=None):
+    """Add the usual CLI folders that exist to the end of PATH (what PATH already finds still wins)."""
+    home = Path(home or Path.home())
+    known = [p for p in os.environ.get('PATH', '').split(os.pathsep) if p]
+    found = [str(p) for pattern in CLI_FOLDERS
+             for p in sorted(home.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True) if p.is_dir()]
+    os.environ['PATH'] = os.pathsep.join(known + [p for p in dict.fromkeys(found) if p not in known])
 
 
 def output(argv):
@@ -112,9 +124,11 @@ def main():
     if not MCP.exists():
         raise SystemExit(f'{MCP} not found. Run: {REPO}/.venv/bin/python -m pip install -e {REPO}')
     prefix = '[dry-run] ' if args.dry_run else ''
+    extend_path()
     for tool, plan in (('claude', claude_plan), ('codex', codex_plan)):
-        if not shutil.which(tool):
-            print(f'skip {tool}: CLI not found', flush=True)
+        cli = shutil.which(tool)
+        if not cli and not HOMES[tool].is_dir():
+            print(f'skip {tool}: not used on this machine (no `{tool}` command, no {HOMES[tool]})', flush=True)
             continue
         for kind, target in skill_plan(tool):
             if kind == 'note':
@@ -125,11 +139,14 @@ def main():
                 shutil.rmtree(target, ignore_errors=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(SKILL, target)
-        for step in plan(args.replace):  # cleanup of earlier versions: report failures, keep going
+        if not cli:  # the skill (above) and the hook (below) are files; only the MCP registration needs the CLI
+            print(f'note: `{tool}` is not on PATH, so its MCP server registration was left as it is. '
+                  f'Run ./setup.sh in a shell where `{tool}` runs.', flush=True)
+        for step in plan(args.replace) if cli else ():  # cleanup of earlier versions: report failures, keep going
             print(prefix + 'run ' + ' '.join(step), flush=True)
             if not args.dry_run and subprocess.run(step, capture_output=True, timeout=120).returncode:
                 print(f'note: {" ".join(step)} failed; remove it by hand if it is still there', flush=True)
-        for step in mcp_plan(tool, args.replace):
+        for step in mcp_plan(tool, args.replace) if cli else ():
             print(prefix + 'run ' + ' '.join(step), flush=True)
             if not args.dry_run:
                 subprocess.run(step, check=True, timeout=120)

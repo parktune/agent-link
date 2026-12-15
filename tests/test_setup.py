@@ -670,3 +670,52 @@ class CodexAppTests(unittest.TestCase):
                 server._read(1)
         finally:
             server.close()
+
+
+class InstallTests(unittest.TestCase):
+    """scripts/install.py from a shell without the CLIs on PATH, as `agent-link update` runs it over SSH."""
+
+    def install(self, home):
+        empty = Path(home, 'empty')
+        empty.mkdir(exist_ok=True)
+        env = {'HOME': str(home), 'PATH': str(empty)}
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'install.py'
+        return subprocess.run([sys.executable, str(script), '--replace'], env=env, capture_output=True, text=True, timeout=60)
+
+    def hook_timeouts(self, home):
+        settings = json.loads(Path(home, '.claude', 'settings.json').read_text())
+        return [hook['timeout'] for event in ('SessionStart', 'Stop') for entry in settings['hooks'][event]
+                for hook in entry['hooks']]
+
+    def test_finds_claude_in_its_usual_folder_when_path_lacks_it(self):
+        from agent_link import claude_hooks
+        with tempfile.TemporaryDirectory() as home:
+            fake = Path(home, '.local', 'bin', 'claude')
+            fake.parent.mkdir(parents=True)
+            fake.write_text(f'#!{sys.executable}\nimport sys\n'
+                            f'open({str(Path(home, "calls"))!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                            'if sys.argv[1:3] == ["mcp", "get"]:\n    sys.exit(1)\n'
+                            'if "--json" in sys.argv:\n    print("[]")\n')
+            fake.chmod(0o755)
+            result = self.install(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('skip claude', result.stdout)
+            self.assertIn('mcp add --scope user agent-link', Path(home, 'calls').read_text())
+            self.assertTrue(Path(home, '.claude', 'skills', 'agent-link', 'SKILL.md').exists())
+            self.assertEqual(self.hook_timeouts(home), [claude_hooks.TIMEOUT] * 2)
+            self.assertIn('skip codex', result.stdout)  # neither the command nor ~/.codex: not used here
+
+    def test_refreshes_the_hook_and_the_skill_even_without_the_cli(self):
+        from agent_link import claude_hooks
+        with tempfile.TemporaryDirectory() as home:
+            settings = Path(home, '.claude', 'settings.json')
+            claude_hooks.install(settings)
+            stale = json.loads(settings.read_text())
+            for event in ('SessionStart', 'Stop'):
+                stale['hooks'][event][0]['hooks'][0]['timeout'] = 7 * 24 * 3600  # installed by an older version
+            settings.write_text(json.dumps(stale))
+            result = self.install(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('note: `claude` is not on PATH', result.stdout)
+            self.assertEqual(self.hook_timeouts(home), [claude_hooks.TIMEOUT] * 2)
+            self.assertTrue(Path(home, '.claude', 'skills', 'agent-link', 'SKILL.md').exists())
