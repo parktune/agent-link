@@ -34,17 +34,18 @@ agent-link hub add-host gpu-server-1
 | 단계 | 내용 |
 |---|---|
 | 1/4 | DNS와 TCP를 점검한다. ProxyJump·ProxyCommand를 쓰면 건너뛰고 SSH 단계에서 판단한다 |
-| 2/4 | SSH 한 번으로 서버의 `agent-link`를 찾는다(PATH, 그다음 `setup.sh`가 만든 `~/.local/bin/agent-link` 링크. clone 위치는 상관없다). `agent-link up`으로 daemon이 꺼져 있으면 띄우고(systemd user 서비스 `agent-link-spoke`, 실패하면 백그라운드 프로세스), 1회용 초대를 받는다. 코드는 SSH 파이프로 hub 메모리에만 들어온다 |
+| 2/4 | SSH 한 번으로 서버의 `agent-link`를 찾는다(PATH, 그다음 `setup.sh`가 만든 `~/.local/bin/agent-link` 링크. clone 위치는 상관없다). `agent-link up --invite`로 daemon이 꺼져 있으면 띄우고(systemd user 서비스 `agent-link-spoke`, 실패하면 백그라운드 프로세스), 1회용 초대를 받는다. 이미 떠 있는 daemon은 다시 시작하지 않는다. 코드는 SSH 파이프로 hub 메모리에만 들어온다 |
 | 3/4 | 256-bit 토큰을 만들어 `enroll`하고 `hello`로 확인한다. 서버에는 해시만 저장된다 |
 | 4/4 | 로컬 hub가 꺼져 있으면 띄우고(`agent-link-hub` 서비스, 실패하면 백그라운드) 새 호스트에 연결됐는지 확인한다 |
 
 - 호스트 이름(에이전트 ID의 앞부분)은 페어링할 때 한 번 정해진다. 후보는 alias이고 `--name`으로 바꿀 수 있다. 서버의 `config.toml`에 `host_name`이 있으면 그것이 우선이고, 이미 돌고 있는 daemon이 있으면 그 이름을 쓴다. hub는 서버가 `enroll_ok`로 알려 준 이름을 저장한다.
 - 서버는 페어링한 이름을 토큰 옆에 저장하고(0.5.7), daemon은 뜰 때마다 `config.toml`의 `host_name` → 페어링한 이름 → `--host-name` → 짧은 hostname 순으로 고른다. 그래서 `agent-link up`을 이름 없이 다시 실행해도 hub가 아는 이름으로 뜬다. 0.5.7 전에 페어링한 서버는 hub의 다음 `hello`에서 이름을 받아 채운다.
-- 그래도 이름이 어긋나면(예: `config.toml`의 `host_name`을 나중에 바꿈) 연결이 `host_mismatch`로 거부되고, `agent-link hub hosts`의 `last_error_detail`과 서버 로그에 고치는 방법이 나온다. 서버에서 `agent-link up --restart`로 페어링한 이름으로 다시 띄우거나, 이름을 바꾸려면 `agent-link hub remove-host` 후 다시 `add-host`한다.
+- 그래도 이름이 어긋나면(예: `config.toml`의 `host_name`을 나중에 바꿈) 연결이 `host_mismatch`로 거부되고, `agent-link hub hosts`의 `last_error_detail`과 서버 로그에 고치는 방법이 나온다. 서버에서 `agent-link up`으로 페어링한 이름으로 다시 띄우거나, 이름을 바꾸려면 `agent-link hub remove-host` 후 다시 `add-host`한다.
 - `agent-link`가 다른 곳에 있으면 `--remote-path`로 지정한다.
 - systemd user 서비스는 로그아웃 후에도 유지하려면 linger가 필요하다(`loginctl enable-linger $USER`, 관리자 정책 확인). 백그라운드 프로세스는 재부팅하면 사라지지만, 다음 `agent-link hub add-host`나 `agent-link up`이 다시 띄운다.
-- 한 머신은 hub와 서버 daemon 중 하나만 맡는다(소켓이 하나다). hub가 있는 PC에서 `agent-link up`/`daemon`을, 서버로 등록된 머신에서 `agent-link hub up`/`serve`/`add-host`/`discover`를 실행하면 거부하고 맞는 명령을 안내한다. 정말 필요하면 `--force`를 붙인다.
+- 한 머신은 hub와 서버 daemon 중 하나만 맡는다(소켓이 하나다). hub가 있는 PC에서 `agent-link up`/`daemon`을, 서버로 등록된 머신에서 `agent-link hub up`/`serve`/`add-host`/`discover`를 실행하면 거부하고 맞는 명령을 안내한다. `--force`는 그 머신의 역할을 바꿀 때만 쓰며, 저장된 상태로 판단한 역할만 무시한다. 반대 역할이 실제로 떠 있으면 `--force`가 있어도 거부한다(0.15.0). 그 전에는 hub가 있는 PC에서 `agent-link up --restart --force`가 hub를 끄고 daemon도 띄우지 못했다.
 - 수동으로 띄우려면 서버에서 `agent-link up`(또는 포그라운드 `agent-link daemon`), 로컬에서 `agent-link hub up`(또는 `agent-link hub serve`)을 쓴다.
+- `agent-link up`과 `agent-link hub up`은 이미 떠 있어도 다시 시작한다(0.15.0). 손으로 실행하는 때는 처음 켤 때, 업데이트나 폴더 이동 뒤, 연결이 이상할 때이고 모두 재시작이 맞는 경우다. 세션의 MCP 서버는 몇 초 안에 다시 붙고, 그 사이 메시지는 메일함과 outbox에 남는다. 옛 `--restart` 옵션은 받기만 하고 아무 일도 하지 않는다. 예외는 `hub add-host`가 부르는 `up --invite`로, 떠 있는 daemon을 그대로 둔다. 아직 페어링하지 않은 daemon을 다시 시작하면 hub가 제안한 이름으로 바뀌어 옛 이름으로 등록한 세션이 지워지기 때문이다.
 
 권장 구성은 서버에 전용 OS 계정을 두고, 그 계정의 `authorized_keys`에 hub 전용 키를 강제 명령으로 등록하는 것이다.
 
@@ -99,8 +100,8 @@ agent-link status        # 서버: hub 연결과 그 hub의 이름·사용자·�
 
 0.6.0부터 명령은 `agent-link` 하나다. 로컬 PC의 hub는 `agent-link hub …`, 서버는 `agent-link …`를 쓴다. `hubctl`과 `agent-hub`는 없어졌다.
 
-1. **서버를 먼저 올린다.** 각 서버의 clone 폴더에서 `git pull && ./setup.sh`를 실행한다. `setup.sh`는 옛 `agent-link-spoke` 서비스를 `agent-link daemon`으로 바꿔 다시 시작하고 옛 링크를 지운다. 백그라운드로 떠 있던 daemon은 그대로 두며, 다음 `agent-link up --restart` 때 바뀐다.
-2. **그다음 로컬 PC를 올린다.** `git pull && ./setup.sh`가 hub 서비스를 `agent-link hub serve`로 바꿔 다시 시작한다. 서비스 파일이 이미 새 명령이면 `agent-link hub up --restart`를 직접 실행한다. hub는 다시 시작할 때 저장된 서버 경로 `…/agent-hub`를 같은 폴더의 `…/agent-link`로 바꾸므로 서버를 다시 등록하지 않아도 된다.
+1. **서버를 먼저 올린다.** 각 서버의 clone 폴더에서 `git pull && ./setup.sh`를 실행한다. `setup.sh`는 옛 `agent-link-spoke` 서비스를 `agent-link daemon`으로 바꿔 다시 시작하고 옛 링크를 지운다. 백그라운드로 떠 있던 daemon은 그대로 두며, 다음 `agent-link up` 때 바뀐다.
+2. **그다음 로컬 PC를 올린다.** `git pull && ./setup.sh`가 hub 서비스를 `agent-link hub serve`로 바꿔 다시 시작한다. 서비스 파일이 이미 새 명령이면 `agent-link hub up`을 직접 실행한다. hub는 다시 시작할 때 저장된 서버 경로 `…/agent-hub`를 같은 폴더의 `…/agent-link`로 바꾸므로 서버를 다시 등록하지 않아도 된다.
 3. `authorized_keys`에 강제 명령을 적용했다면 `…/agent-hub endpoint`를 `…/agent-link endpoint`로 고친다.
 
 서버를 올렸는데 hub가 아직 옛 버전이면, hub는 서버에서 `agent-hub`를 찾지 못해 연결이 끊긴다. 2단계를 마치면 다시 붙는다.

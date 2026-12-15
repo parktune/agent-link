@@ -387,7 +387,7 @@ class PairedNameTests(Environment):
             [{'op': 'hello', 'v': PROTOCOL_VERSION, 'token': 'T' * 43, 'host': 'gpu-server-2'}], '')
         self.assertEqual(reply['code'], 'host_mismatch')
         self.assertIn('runs as "gpu1" but was paired with the hub as "gpu-server-2"', reply['detail'])
-        self.assertIn('agent-link up --restart', reply['detail'])
+        self.assertIn('run `agent-link up` (it restarts', reply['detail'])
         self.assertIsNone(spoke.link)
         await process.wait()
 

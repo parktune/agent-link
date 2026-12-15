@@ -28,10 +28,12 @@ def executable(name):
     return str(Path(sys.executable).with_name(name))
 
 
-def daemon_argv(kind, host_name=None):
-    if kind == 'hub':
-        return [executable('agent-link'), 'hub', 'serve']
-    return [executable('agent-link'), 'daemon'] + (['--host-name', host_name] if host_name else [])
+def daemon_argv(kind, host_name=None, force=False):
+    """`force` goes on to the daemon, which checks this machine's role again when the service starts it."""
+    argv = [executable('agent-link'), 'hub', 'serve'] if kind == 'hub' else [executable('agent-link'), 'daemon']
+    if kind != 'hub' and host_name:
+        argv += ['--host-name', host_name]
+    return argv + (['--force'] if force else [])
 
 
 def _systemd(kind, argv):
@@ -73,9 +75,9 @@ def lingering():
     return result is None or result.stdout.strip() != 'no'
 
 
-def start(kind, host_name=None, socket_path=None, wait=15):
+def start(kind, host_name=None, socket_path=None, wait=15, force=False):
     """Start the daemon and wait for its socket. Returns how it was started."""
-    argv = daemon_argv(kind, host_name)
+    argv = daemon_argv(kind, host_name, force)
     how = 'systemd' if _systemd(kind, argv) else None
     if how is None:
         _background(kind, argv)

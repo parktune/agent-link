@@ -51,10 +51,10 @@ echo "[4/4] linked agent-link into ~/.local/bin"
 # Services written before 0.6.0 run commands that no longer exist: rewrite them and restart.
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 if grep -qs 'hubctl serve' "$units/agent-link-hub.service"; then
-    .venv/bin/agent-link hub up --restart >/dev/null && echo "      moved the hub service to agent-link hub serve"
+    .venv/bin/agent-link hub up >/dev/null && echo "      moved the hub service to agent-link hub serve"
 fi
 if grep -qs 'agent-hub daemon' "$units/agent-link-spoke.service"; then
-    .venv/bin/agent-link up --restart >/dev/null && echo "      moved the server daemon service to agent-link daemon"
+    .venv/bin/agent-link up >/dev/null && echo "      moved the server daemon service to agent-link daemon"
 fi
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;

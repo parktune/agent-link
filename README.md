@@ -44,6 +44,8 @@ SSH로 들어가 daemon을 띄우고, 1회용 초대로 토큰을 등록하고, 
 ```bash
 agent-link update          # 로컬 PC에서: 서버들 먼저, 그다음 이 PC를 올리고 hub 재시작 (서버에서 실행하면 그 서버만)
 agent-link status          # 어디서든: PC면 hub와 서버 연결, 서버면 daemon과 hub 연결, 세션 목록
+agent-link hub up          # 로컬 PC에서: hub를 띄운다. 떠 있으면 다시 시작한다
+agent-link up              # 서버에서: daemon을 띄운다. 떠 있으면 다시 시작한다
 ```
 
 `update`는 `--dry-run`(계획만), `--local-only`(이 머신만), `--hosts a,b`를 받습니다. `status --json`은 전체 정보를 보여 줍니다.

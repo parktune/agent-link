@@ -142,11 +142,114 @@ class ChannelPolicyTests(unittest.TestCase):
             self.assertIsNotNone(claude_channel_policy(home, managed=()))
 
 
+class RestartTests(unittest.TestCase):
+    """`up` and `hub up` restart what runs; only add-host's `up --invite` leaves a running daemon alone."""
+
+    def run_cli(self, state, *argv):
+        env = {**os.environ, 'AGENT_HUB_STATE': state, 'AGENT_HUB_BOX': state + '/box'}
+        return subprocess.run([sys.executable, '-m', 'agent_link', *argv], env=env, capture_output=True, text=True,
+                              timeout=30)
+
+    def status(self, state):
+        return json.loads(self.run_cli(state, 'status', '--json').stdout)
+
+    def stop(self, state):
+        result = self.run_cli(state, 'status', '--json')
+        if result.returncode == 0:
+            os.kill(json.loads(result.stdout)['pid'], signal.SIGTERM)
+            time.sleep(0.2)
+
+    def test_up_restarts_a_running_daemon_under_the_same_name(self):
+        with tempfile.TemporaryDirectory(prefix='al-') as state:
+            try:
+                first = json.loads(self.run_cli(state, 'up', '--json', '--host-name', 'gpu-server-1').stdout)
+                self.assertEqual(first['started'], 'background')
+                pid = self.status(state)['pid']
+                for argv in (('up',), ('up', '--restart')):  # --restart is accepted and changes nothing
+                    result = self.run_cli(state, *argv, '--host-name', 'gpu-server-1')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('is restarted (background)', result.stdout)
+                    now = self.status(state)
+                    self.assertNotEqual(now['pid'], pid)
+                    self.assertEqual((now['role'], now['host']), ('spoke', 'gpu-server-1'))
+                    pid = now['pid']
+                invited = json.loads(self.run_cli(state, 'up', '--json', '--invite').stdout)
+                self.assertIsNone(invited['started'])
+                self.assertEqual(self.status(state)['pid'], pid)
+            finally:
+                self.stop(state)
+
+    def test_hub_up_restarts_a_running_hub(self):
+        with tempfile.TemporaryDirectory(prefix='al-') as state:
+            try:
+                first = json.loads(self.run_cli(state, 'hub', 'up').stdout)
+                self.assertEqual(first, {'hub': 'background', 'restarted': False})
+                pid = self.status(state)['pid']
+                second = json.loads(self.run_cli(state, 'hub', 'up').stdout)
+                self.assertEqual(second, {'hub': 'background', 'restarted': True})
+                now = self.status(state)
+                self.assertEqual(now['role'], 'hub')
+                self.assertNotEqual(now['pid'], pid)
+            finally:
+                self.stop(state)
+
+
 class RoleGuardTests(unittest.TestCase):
     def run_cli(self, state, *argv):
         env = {**os.environ, 'AGENT_HUB_STATE': state, 'AGENT_HUB_BOX': state + '/box'}
         return subprocess.run([sys.executable, '-m', 'agent_link', *argv], env=env, capture_output=True, text=True,
                               timeout=30)
+
+    def status(self, state):
+        return json.loads(self.run_cli(state, 'status', '--json').stdout)
+
+    def stop(self, state):
+        result = self.run_cli(state, 'status', '--json')
+        if result.returncode == 0:
+            os.kill(json.loads(result.stdout)['pid'], signal.SIGTERM)
+            time.sleep(0.2)
+
+    def test_force_never_stops_a_running_hub(self):
+        with tempfile.TemporaryDirectory(prefix='al-') as state:
+            try:
+                self.assertEqual(self.run_cli(state, 'hub', 'up').returncode, 0)
+                pid = self.status(state)['pid']
+                for argv in (('up',), ('up', '--force'), ('up', '--restart', '--force'), ('daemon', '--force')):
+                    result = self.run_cli(state, *argv)
+                    self.assertEqual(result.returncode, 1, argv)
+                    self.assertIn('is the agent-link hub', result.stderr)
+                    self.assertIn('--force does not stop it', result.stderr)
+                    now = self.status(state)
+                    self.assertEqual((now['role'], now['pid']), ('hub', pid), argv)
+            finally:
+                self.stop(state)
+
+    def test_force_never_stops_a_running_server_daemon(self):
+        with tempfile.TemporaryDirectory(prefix='al-') as state:
+            try:
+                self.assertEqual(self.run_cli(state, 'up').returncode, 0)
+                pid = self.status(state)['pid']
+                for argv in (('hub', 'up'), ('hub', 'up', '--force'), ('hub', 'up', '--restart', '--force')):
+                    result = self.run_cli(state, *argv)
+                    self.assertEqual(result.returncode, 1, argv)
+                    self.assertIn('is an agent-link server', result.stderr)
+                    now = self.status(state)
+                    self.assertEqual((now['role'], now['pid']), ('spoke', pid), argv)
+            finally:
+                self.stop(state)
+
+    def test_force_starts_a_daemon_on_a_machine_that_only_has_the_state_of_a_hub(self):
+        from agent_link.hub import HubStore
+        with tempfile.TemporaryDirectory(prefix='al-') as state:
+            store = HubStore(Path(state, 'hub', 'hub.sqlite3'))
+            store.add_host('gpu-server-1', 'gpu-server-1', '/srv/agent-link', 't' * 43)
+            store.db.close()
+            try:
+                result = self.run_cli(state, 'up', '--force')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.status(state)['role'], 'spoke')
+            finally:
+                self.stop(state)
 
     def test_server_commands_refuse_on_the_hub_pc(self):
         from agent_link.hub import HubStore
@@ -401,7 +504,7 @@ class UpdateTests(unittest.TestCase):
         from agent_link.cli import installed_version, remote_update_command
         command = remote_update_command('/srv/a b/agent-link/.venv/bin/agent-link')
         self.assertTrue(command.startswith("cd '/srv/a b/agent-link' && git pull --ff-only && ./setup.sh && "
-                                           ".venv/bin/agent-link up --restart"))
+                                           ".venv/bin/agent-link up >/dev/null"))
         self.assertEqual(installed_version('[1/4] x\n[2/4] installed agent-link 0.7.0\n[3/4] y'), '0.7.0')
         self.assertIsNone(installed_version('nothing here'))
 

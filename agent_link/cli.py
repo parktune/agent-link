@@ -347,9 +347,10 @@ def run_hub(args):
         require_role('hub', getattr(args, 'force', False))
     root = private_directory(state_root() / 'hub')
     if args.command == 'up':
-        if args.restart and service.alive():
+        restarted = service.alive()  # require_role made sure that what runs here is a hub
+        if restarted:
             stop_running()
-        emit({'hub': 'already running' if service.alive() else service.start('hub')})
+        emit({'hub': service.start('hub', force=args.force), 'restarted': restarted})
         return 0
     if args.command == 'serve':
         config = Config.load()
@@ -437,11 +438,8 @@ def _count(path, query):
         db.close()
 
 
-def machine_role():
-    """What this machine is set up as: running, else from its state (paired servers, or a hub token)."""
-    role = running_role()
-    if role:
-        return role
+def state_role():
+    """What this machine's saved state says it is: 'hub' (it has paired servers), 'spoke' (a hub token), else None."""
     if _count(state_root() / 'hub' / 'hub.sqlite3', 'SELECT COUNT(*) FROM hosts'):
         return 'hub'
     if _count(state_root() / 'spoke' / 'spoke.sqlite3', 'SELECT COUNT(*) FROM tokens'):
@@ -449,15 +447,34 @@ def machine_role():
     return None
 
 
+def machine_role():
+    """What this machine is set up as: running, else from its state (paired servers, or a hub token)."""
+    return running_role() or state_role()
+
+
+WRONG_ROLE = {
+    'hub': ('This machine is the agent-link hub (the local PC). `agent-link up` and `daemon` are for servers; '
+            'use `agent-link hub up` here.'),
+    'spoke': ('This machine is an agent-link server (its daemon is paired with a hub). The hub runs on the local PC; '
+              'use `agent-link up` here.'),
+}
+ROLE_NAME = {'hub': 'hub', 'spoke': 'server daemon'}
+
+
 def require_role(wanted, force=False):
-    """Keep `agent-link up` off the hub's PC and `agent-link hub ...` off a server: one socket, one role."""
-    role = None if force else machine_role()
-    if role == 'hub' and wanted == 'spoke':
-        raise SystemExit('This machine is the agent-link hub (the local PC). `agent-link up` and `daemon` are for '
-                         'servers; use `agent-link hub up` here. Pass --force to override.')
-    if role == 'spoke' and wanted == 'hub':
-        raise SystemExit('This machine is an agent-link server (its daemon is paired with a hub). The hub runs on the '
-                         'local PC; use `agent-link up` here. Pass --force to override.')
+    """Keep `agent-link up` off the hub's PC and `agent-link hub ...` off a server: one socket, one role.
+
+    --force overrides what the saved state says, never what runs: `up` would stop the hub that holds the socket
+    (and `hub up` the server daemon), and leave this machine with neither.
+    """
+    other = 'hub' if wanted == 'spoke' else 'spoke'
+    running = running_role()
+    if running == other:
+        raise SystemExit(f'{WRONG_ROLE[other]} The {ROLE_NAME[other]} is running, and --force does not stop it: '
+                         f'stop it yourself first (`systemctl --user disable --now agent-link-{other}`, or end the '
+                         'pid that `agent-link status --json` shows) if this machine is to change its role.')
+    if not running and not force and state_role() == other:
+        raise SystemExit(f'{WRONG_ROLE[other]} Pass --force only if this machine is to change its role.')
 
 
 def claude_hook_watch(socket_path=None, wait_registration=60, interval=2.0):
@@ -570,10 +587,13 @@ def run_spoke(args):
     store = spoke_store()
     if args.command == 'up':
         how = None
-        if args.restart and service.alive():
+        # `up` restarts a running daemon. With --invite (hub add-host) it only starts a stopped one: a daemon that
+        # is not paired yet would come back under the hub's suggested name and drop the sessions of its old one.
+        restarted = service.alive() and not args.invite
+        if restarted:
             stop_running()
         if not service.alive():
-            how = service.start('spoke', host_name=daemon_host_name(store, args.host_name))
+            how = service.start('spoke', host_name=daemon_host_name(store, args.host_name), force=args.force)
         info = asyncio.run(ask(default_socket(), 'status'))
         result = {'host': info['host'], 'path': service.executable('agent-link'), 'started': how}
         if args.invite:
@@ -581,7 +601,8 @@ def run_spoke(args):
         if args.json:
             print(json.dumps(result), flush=True)
         else:
-            print(f'agent-link daemon for host "{info["host"]}" is {"running" if not how else "started (" + how + ")"}.')
+            state = f'{"restarted" if restarted else "started"} ({how})' if how else 'running'
+            print(f'agent-link daemon for host "{info["host"]}" is {state}.')
         return 0
     if args.command == 'daemon':
         config = Config.load(host_name=daemon_host_name(store, args.host_name))
@@ -643,18 +664,20 @@ def build_parser():
     status.add_argument('--json', action='store_true', help='Everything the hub or daemon reports, as JSON')
 
     # Server side: the spoke daemon.
-    up = commands.add_parser('up', help='Server: start the daemon in the background if it is not running')
+    up = commands.add_parser('up', help='Server: start the daemon in the background; a running one is restarted')
     up.add_argument('--host-name', help='Host name in agent IDs at first pairing (config host_name and the '
                     'paired name win)')
-    up.add_argument('--restart', action='store_true', help='Restart a running daemon (e.g. to take the paired name)')
-    up.add_argument('--invite', action='store_true', help='Also issue a one-use invitation (for agent-link hub add-host)')
+    up.add_argument('--restart', action='store_true', help=argparse.SUPPRESS)  # `up` restarts since 0.15.0
+    up.add_argument('--invite', action='store_true', help='Also issue a one-use invitation and leave a running daemon '
+                    'as it is (for agent-link hub add-host)')
     up.add_argument('--json', action='store_true')
-    up.add_argument('--force', action='store_true', help='Start even though this machine is set up as the hub')
+    up.add_argument('--force', action='store_true', help='Start even though this machine has the state of a hub '
+                    '(a running hub is never stopped)')
     daemon = commands.add_parser('daemon', help='Server: run the daemon in the foreground (what `up` starts)')
     daemon.add_argument('--socket', type=Path)
     daemon.add_argument('--host-name', help='Host name in agent IDs when config.toml has none and the server is '
                         'not paired yet (default: short hostname)')
-    daemon.add_argument('--force', action='store_true', help='Run even though this machine is set up as the hub')
+    daemon.add_argument('--force', action='store_true', help='Run even though this machine has the state of a hub')
     commands.add_parser('endpoint', help='Server: SSH forced command the hub runs').add_argument('--socket', type=Path)
     commands.add_parser('revoke', help='Server: delete the hub peer token and drop the hub connection')
     unregister = commands.add_parser('unregister', help='Unregister a session, on whatever host it lives')
@@ -678,12 +701,14 @@ def build_parser():
     # Local PC: the hub.
     hub = commands.add_parser('hub', help='Local PC: the hub and the servers it connects to').add_subparsers(
         dest='hub_command', required=True)
-    hub_up = hub.add_parser('up', help='Start the hub in the background (systemd user service if possible)')
-    hub_up.add_argument('--restart', action='store_true', help='Restart a running hub (e.g. after an update)')
-    hub_up.add_argument('--force', action='store_true', help='Start even though this machine is set up as a server')
+    hub_up = hub.add_parser('up', help='Start the hub in the background (systemd user service if possible); '
+                            'a running one is restarted')
+    hub_up.add_argument('--restart', action='store_true', help=argparse.SUPPRESS)  # `hub up` restarts since 0.15.0
+    hub_up.add_argument('--force', action='store_true', help='Start even though this machine has the state of a '
+                        'server (a running server daemon is never stopped)')
     serve = hub.add_parser('serve', help='Run the hub in the foreground (what `hub up` starts)')
     serve.add_argument('--socket', type=Path)
-    serve.add_argument('--force', action='store_true', help='Run even though this machine is set up as a server')
+    serve.add_argument('--force', action='store_true', help='Run even though this machine has the state of a server')
     add = hub.add_parser('add-host', help='Connect a server by its SSH alias (from ~/.ssh/config)')
     add.add_argument('alias')
     add.add_argument('--name', help='Host name in agent IDs (default: the alias)')
@@ -782,7 +807,7 @@ def show_status(socket_path, as_json=False):
         info = asyncio.run(ask(socket_path, 'status'))
     except ProtocolError as error:
         raise SystemExit(f'The running hub/daemon does not answer status ({error.code}); it is an older version. '
-                         'Restart it: `agent-link hub up --restart` (PC) or `agent-link up --restart` (server).') from None
+                         'Restart it: `agent-link hub up` (PC) or `agent-link up` (server).') from None
     info.pop('rid', None)
     info.pop('op', None)
     if as_json:
@@ -824,7 +849,7 @@ def update_local(dry_run=False):
 def remote_update_command(remote_path):
     """Shell for a server: its clone is two levels above the agent-link it was paired with (.venv/bin/)."""
     repo = str(PurePosixPath(remote_path).parents[2])
-    return (f'cd {shlex.quote(repo)} && git pull --ff-only && ./setup.sh && .venv/bin/agent-link up --restart >/dev/null '
+    return (f'cd {shlex.quote(repo)} && git pull --ff-only && ./setup.sh && .venv/bin/agent-link up >/dev/null '
             f'&& .venv/bin/python -c "import agent_link; print(\'version\', agent_link.__version__)"')
 
 

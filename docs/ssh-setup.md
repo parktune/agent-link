@@ -58,7 +58,7 @@ hub 서비스가 키를 쓰려면 키가 ssh-agent에 올라가 있고, 서비�
 - **서비스가 agent를 못 찾을 때:** 터미널에서 다음을 실행해 알려 주고 hub를 다시 띄웁니다.
   ```bash
   systemctl --user import-environment SSH_AUTH_SOCK
-  agent-link up --restart
+  agent-link hub up
   ```
 
 재부팅 직후처럼 키가 아직 agent에 없으면 그동안은 연결이 실패합니다. 키가 올라가면 hub가 다시 붙습니다. 이게 번거로우면 agent-link 전용으로 passphrase 없는 키를 따로 만들어 그 alias에만 `IdentityFile`로 지정합니다.
