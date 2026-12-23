@@ -5,7 +5,9 @@ available for it, or the push failed. Layout: <root>/<tool>-<name>/received/[rea
 <root>/<tool>-<name>/watch.pid while a session waits for mail with `agent-link wait-box`,
 <root>/<tool>-<name>/watch.off when the user turned that watch off, and <root>/<tool>-<name>/watch.seen
 with the unread files the Claude hook already woke the session for, and <root>/<tool>-<name>/watch.pending with
-the messages it last handed over, until the next hook confirms they reached the session. A folder no registered session uses gets
+the messages it last handed over, until the next hook confirms they reached the session, and
+<root>/<tool>-<name>/watch.session with the Claude process the hook last ran in (see session_alive). A folder no
+registered session uses gets
 <root>/<tool>-<name>/unregistered (see Box.tidy).
 """
 import json
@@ -189,6 +191,54 @@ def recover_lost(folder):
         except OSError:
             pass
     return restored
+
+
+def _session_file(folder):
+    return Path(folder).parent / 'watch.session'
+
+
+def process_start(pid):
+    """When a process started (clock ticks since boot): tells it from a later process that got the same PID."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return ''
+
+
+def hook_session_pid():
+    """The Claude Code process that runs this hook: our parent, or its parent when a shell runs the command."""
+    parent = os.getppid()
+    try:
+        if b'wait-box' in Path(f'/proc/{parent}/cmdline').read_bytes():
+            return int(Path(f'/proc/{parent}/stat').read_text().rsplit(')', 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return parent
+
+
+def note_session(folder, pid=None):
+    """The Claude hook leaves the process it runs in, every time it starts (SessionStart and after each turn)."""
+    pid = pid or hook_session_pid()
+    try:
+        _private(Path(folder).parent)
+        _session_file(folder).write_text(f'{pid} {process_start(pid)}\n')
+    except OSError:
+        pass
+
+
+def session_alive(folder):
+    """PID of the live Claude process whose hook last ran for this mailbox, or None.
+
+    That process is the open session, whatever became of its MCP server: between the hook waking it and the end
+    of that turn no waiter runs, and the session is busy with the message it was woken for.
+    """
+    try:
+        pid, _, started = _session_file(folder).read_text().strip().partition(' ')
+        pid = int(pid)
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    return pid if process_start(pid) == started else None
 
 
 def _pending_file(folder):

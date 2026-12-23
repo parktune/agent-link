@@ -127,6 +127,16 @@ class AdapterTests(Environment):
             self.assertEqual((queued[0][0], queued[0][2]), ('0199-abc', True))
             self.assertIn('train', queued[0][1])
             asked = await with_thread.call('send_message', {'to': 'claude:alpha', 'content': 'which run?'})
+            self.assertEqual((asked['status'], asked['receiver']), ('delivered', 'open'))
+            await self.session('gpu1', 'claude', 'boxed', delivery='box')
+            gone = await self.session('gpu1', 'claude', 'gone')
+            await gone.stop()
+            self.sessions.remove(gone)
+            await until(lambda: self.spokes['gpu1'].agents['gpu1:claude:gone'].conn is None)
+            # "stored" reads like "not delivered": the result says outright whether the receiving session is open.
+            results = [await with_thread.call('send_message', {'to': to, 'content': 'x'}) for to in ('boxed', 'gone')]
+            self.assertEqual([(r['status'], r['receiver']) for r in results],
+                             [('stored', 'open'), ('stored_offline', 'closed')])
             answer = await sender.send('codex:trainer', 'run 7', type='reply', in_reply_to=asked['id'])
             self.assertEqual((answer['turn'], queued[1][2]), ('queued', False))  # a reply waits for the turn to end
             self.assertEqual((await sender.send('codex:notes', 'note'))['status'], 'stored')
@@ -161,6 +171,35 @@ class AdapterTests(Environment):
         finally:
             del os.environ['CLAUDE_CODE_SESSION_ID']
 
+
+    async def test_a_session_takes_its_registration_back_when_the_connection_that_took_it_leaves(self):
+        from agent_link.client import SpokeClient
+        spoke = await self.server('gpu1', allow_origination='host')
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 'sid-head'}):
+            adapter = Adapter('claude', self.root / 'gpu1/s.sock', channel=False)
+        adapter.registration = {'name': 'head'}  # registered when it connects
+        task = asyncio.create_task(adapter.run())
+        other = SpokeClient(self.root / 'gpu1/s.sock')  # a script that registers as this session to send one message
+        try:
+            await until(lambda: adapter.identity is not None)
+            await other.connect()
+            await other.request('register', tool='claude', name='head', session_id='sid-head', delivery='box')
+            await until(lambda: adapter.displaced)
+            self.assertEqual((adapter.whoami()['registered'], adapter.whoami()['withdrawn']), (False, True))
+            await adapter.reclaim()  # the other connection still holds it: nothing to take back
+            self.assertIsNone(adapter.identity)
+            await other.close()
+            await until(lambda: spoke.agents['gpu1:claude:head'].conn is None)
+            await adapter.reclaim()
+            self.assertEqual((adapter.whoami()['id'], 'withdrawn' in adapter.whoami()), ('gpu1:claude:head', False))
+            self.assertIs(spoke.agents['gpu1:claude:head'].conn.agent, spoke.agents['gpu1:claude:head'])
+
+            await adapter.call('unregister', {})  # withdrawn by the user: never taken back
+            await adapter.reclaim()
+            self.assertEqual((adapter.identity, adapter.displaced), (None, False))
+        finally:
+            await other.close()
+            await self.stop(adapter, task, [])
 
     async def claude_without_push(self):
         await self.server('gpu1', allow_origination='host')
@@ -329,6 +368,36 @@ class WaitForMailTests(unittest.TestCase):
                     mock.patch.object(sys, 'stdin', stdin), mock.patch.object(sys, 'stderr', stderr):
                 self.assertEqual(cli.claude_hook_watch(interval=0), 2)
             self.assertIn('no new message', stderr.getvalue())
+            from agent_link.box import session_alive
+            self.assertEqual(session_alive(box), os.getppid())  # the process the hook ran in: the open session
+            agent['box'] = str(Path(root, 'claude-off', 'received'))  # noted even where the watch is turned off
+            Path(root, 'claude-off').mkdir()
+            Path(root, 'claude-off', 'watch.off').touch()
+            stdin = io.StringIO(json.dumps({'session_id': 'sid', 'hook_event_name': 'Stop'}))
+            with mock.patch.object(cli.service, 'alive', return_value=True), mock.patch.object(cli, 'ask', ask), \
+                    mock.patch.object(sys, 'stdin', stdin):
+                self.assertEqual(cli.claude_hook_watch(interval=0), 0)
+            self.assertEqual(session_alive(agent['box']), os.getppid())
+
+    def test_the_hook_finds_the_claude_process_behind_the_shell_that_runs_it(self):
+        from agent_link import box
+
+        class Proc:
+            def __init__(self, text):
+                self.text = text
+
+            def read_bytes(self):
+                return self.text.encode()
+
+            def read_text(self):
+                return self.text
+        files = {'/proc/50/cmdline': '/bin/sh\0-c\0python -m agent_link wait-box --hook\0',
+                 '/proc/50/stat': '50 (sh) S 40 50 50 0 -1', '/proc/60/cmdline': 'claude\0--resume\0'}
+        with mock.patch.object(box, 'Path', lambda name: Proc(files[name])):
+            with mock.patch.object(box.os, 'getppid', return_value=50):
+                self.assertEqual(box.hook_session_pid(), 40)  # sh -c ... is our parent; Claude Code is its parent
+            with mock.patch.object(box.os, 'getppid', return_value=60):
+                self.assertEqual(box.hook_session_pid(), 60)  # the shell exec'ed the hook: Claude Code is our parent
 
     def test_waits_for_a_folder_that_does_not_exist_yet_and_ignores_a_stale_lock(self):
         with tempfile.TemporaryDirectory() as root:

@@ -384,7 +384,7 @@ class Hub:
             link.directory_sent = None  # resent on the next change or reconnect
 
     def all_agents(self):
-        agents = [a.public() for a in self.local.agents.values()]
+        agents = self.local.public_agents()
         for host in sorted(self.presence):
             agents.extend(self.presence[host])
         return agents

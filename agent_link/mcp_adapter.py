@@ -21,6 +21,9 @@ from .protocol import NAME, ProtocolError
 from .sessions import TitleTracker, claude_ancestors, claude_lost_continuations, codex_session_name
 from .state import default_socket
 
+# What a send status says about the receiving session. `stored` reads like "not delivered", so the result says it outright.
+RECEIVER = {'delivered': 'open', 'stored': 'open', 'stored_offline': 'closed'}
+
 CODEX_INSTRUCTIONS = (
     'agent-link tools exchange messages with other AI agent sessions through the user\'s agent hub. '
     'Messages pushed into this session start with [agent-link]; the user already sees them, so do not repeat '
@@ -50,6 +53,7 @@ class Adapter:
         self.registration = None
         self.identity = None
         self.withdrawn = False  # unregistered in this session: /agent-link must not register it again quietly
+        self.displaced = False  # another connection of this session took the registration (see reclaim)
         self.notify = None
         self.ready = asyncio.Event()
         self.titles = None  # TitleTracker of this session's /rename name
@@ -145,9 +149,27 @@ class Adapter:
         while True:
             await asyncio.sleep(self.FOLLOW_INTERVAL)
             try:
+                await self.reclaim()
                 await self.follow_rename()
             except (OSError, ProtocolError):
                 pass
+
+    async def reclaim(self):
+        """Take the registration back once the connection that took it over is gone.
+
+        A second MCP server of this session, or a script that registers as it to send one message, takes the
+        registration and then leaves. Without this the session stays open but registered to nobody: it shows as
+        closed and cannot send.
+        """
+        if not self.displaced or not self.client.connected:
+            return
+        found = (await self.client.request('lookup', session_id=self.session_id)).get('agent')
+        if not found or found['tool'] != self.tool:
+            self.displaced = False  # unregistered meanwhile: this session stays withdrawn
+        elif found.get('connected') is False:  # None: a daemon that does not say, so nothing to go by
+            self.displaced = self.withdrawn = False
+            self.registration = {'name': found['name']}
+            await self._register()
 
     async def follow_rename(self):
         """Register under the session's new /rename name; the daemon moves the old registration and mailbox.
@@ -246,7 +268,7 @@ class Adapter:
                                     'digits, _ . -); pass a name')
         self.registration = {'name': name}
         self.followed = self.session_name()  # an explicit name holds until the session is renamed again
-        self.withdrawn = False
+        self.withdrawn = self.displaced = False
         if not self.client.connected:
             raise ProtocolError('offline', 'agent-link daemon is not running on this machine; the registration '
                                 'is kept and sent when it starts')
@@ -254,7 +276,11 @@ class Adapter:
         return self.whoami()
 
     def withdrawn_by_daemon(self, reason):
-        """`agent-link unregister` (or expiry) dropped this session's registration: do not register it again here."""
+        """`agent-link unregister` (or expiry) dropped this session's registration: do not register it again here.
+
+        When another connection of this same session took it over instead, it is taken back after that one leaves.
+        """
+        self.displaced = bool(str(reason or '').startswith('taken over') and self.registration and self.session_id)
         self.registration = self.identity = None
         self.withdrawn = True
 
@@ -265,7 +291,7 @@ class Adapter:
         stop_waiter(self.identity['box'])
         await self.client.request('unregister')
         self.registration = self.identity = None
-        self.withdrawn = True
+        self.withdrawn, self.displaced = True, False
         return {**self.whoami(), 'unregistered': agent}
 
     def set_watch(self, enabled):
@@ -292,7 +318,8 @@ class Adapter:
         if name == 'send_message':
             reply = await self.client.request('send', to=args['to'], content=args['content'],
                                               type=args.get('type') or 'request', in_reply_to=args.get('in_reply_to') or None)
-            return {k: reply[k] for k in ('id', 'status', 'turn', 'route') if k in reply}
+            reply = {**reply, 'receiver': RECEIVER.get(reply.get('status'))}
+            return {k: reply[k] for k in ('id', 'status', 'receiver', 'turn', 'route') if reply.get(k) is not None}
         if name == 'check_box':
             reply = await self.client.request('receive', limit=args.get('limit', 20))
             result = {'box': reply['box'], 'messages': reply['messages'],
@@ -326,15 +353,17 @@ TOOLS = [
     ('list_agents', 'List agent sessions known to agent-link (ID host:tool:name, status, delivery). '
      'Covers every host: a server learns the other hosts\' agents from the hub while it is connected.',
      {'filter': {'type': 'string'}}, []),
-    ('send_message', 'Send a message to another agent and return immediately with its message_id and status '
-     '(delivered = pushed into the open session, stored/stored_offline = saved to its mailbox, queued = hub not '
-     'reachable yet). For a Codex receiver `turn` says how it went in: interrupted (its running turn was stopped '
+    ('send_message', 'Send a message to another agent and return immediately with its message_id and status: '
+     'delivered = pushed into the open session; stored = put in the mailbox of an OPEN session (a Claude session\'s '
+     'hook wakes it with the message, normally within a minute; it is not closed); stored_offline = the session is '
+     'closed and reads the message when it is opened again; queued = hub not reachable yet. `receiver` says open or '
+     'closed outright: go by it when you report. For a Codex receiver `turn` says how it went in: interrupted (its running turn was stopped '
      'for this message), started (it was idle) or queued (it reads the message when its running turn ends). `to` is host:tool:name, tool:name or name. Use type="reply" with in_reply_to to answer a request. '
      'Write `content` as normal sentences with normal spacing and punctuation, in the user\'s language; keep it short '
      'by saying less, never by dropping spaces or squeezing words, IDs and numbers together.',
      {'to': {'type': 'string'}, 'content': {'type': 'string'},
       'type': {'type': 'string', 'enum': ['request', 'reply']}, 'in_reply_to': {'type': 'string'}}, ['to', 'content']),
-    ('check_box', 'Read unread messages from this session\'s mailbox folder (messages that could not be pushed).',
+    ('check_box', 'Read unread messages from this session\'s mailbox folder (messages that were not pushed into it).',
      {'limit': {'type': 'integer'}}, []),
     ('recent_messages', 'Debugging (local PC only): recent message metadata routed by the hub. No bodies.',
      {'limit': {'type': 'integer'}}, []),

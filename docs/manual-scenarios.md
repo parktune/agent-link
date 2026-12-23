@@ -38,6 +38,7 @@
 | S15 | 토큰 없음·오류·revoke·허용 외 프레임 | `test_s15_*` | `agent-link revoke` 후 `agent-link hub hosts`에 `unauthorized` |
 | S16 | 스트림 끊김 후 재연결 | `test_s7_s16...` | |
 | S17 | 박스 세션으로 전송 | `test_s5_s17...` | `stored`, `check_box`로 읽힌다 |
+| S17a | MCP 서버가 죽은 열린 Claude 세션으로 전송 | `test_a_claude_session_without_its_mcp_server...` | hook이 돈 Claude 프로세스가 살아 있으면 `stored`이고 online으로 보인다. 그 프로세스가 끝나면 `stored_offline` |
 
 ## 기록
 

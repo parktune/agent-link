@@ -15,6 +15,7 @@ import os
 import secrets
 import time
 
+from .box import session_alive, waiter_alive
 from .protocol import (HUB_TO_HOST, NAME, PROTOCOL_VERSION, TYPES, FRAME_LIMIT, ProtocolError, agent_id, check_name,
                        check_tool, make_message, parse_target, read_frame, validate_message, write_frame)
 from .state import open_db
@@ -193,16 +194,13 @@ class Agent:
     started_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     last_message: float = field(default_factory=time.time)  # last message sent or received
-    conn: object = None
+    conn: object = None  # its MCP server's connection; an open session may have none (see Spoke.is_open)
 
-    @property
-    def status(self):
-        return 'online' if self.conn else 'offline'
-
-    def public(self):
+    def public(self, is_open=None):
         return {'id': self.id, 'host': self.host, 'tool': self.tool, 'name': self.name,
                 'cwd': self.cwd, 'session_id': self.session_id, 'started_at': self.started_at,
-                'last_seen': self.last_seen, 'last_message': self.last_message, 'status': self.status,
+                'last_seen': self.last_seen, 'last_message': self.last_message,
+                'status': 'online' if (self.conn if is_open is None else is_open) else 'offline',
                 'delivery': self.delivery}
 
 
@@ -265,11 +263,29 @@ class Spoke:
         # Agents on other hosts, as the hub last reported them (`directory`), so local sessions can find them.
         self.directory = []
         self.on_presence = None
-        self.list_agents = lambda filter_text='': [a for a in [x.public() for x in self.agents.values()] + self.directory
+        self.list_agents = lambda filter_text='': [a for a in self.public_agents() + self.directory
                                                    if matches(a, filter_text)]
         self.server = None
         self._tasks = set()
         self._tidied = 0.0
+
+    # ---- open or closed ---------------------------------------------------------------------
+    def is_open(self, agent):
+        """Whether the session is open, which its MCP server's connection alone does not tell.
+
+        A Claude session stays open when that server dies, or when another connection took its registration and
+        left; its mailbox hook still hands it every message. So a live hook waiter counts, and so does the Claude
+        process the hook last ran in (no waiter runs while the session works on the message it was woken for).
+        """
+        if agent.conn:
+            return True
+        if agent.tool != 'claude':
+            return False
+        folder = self.box.folder(agent.id)
+        return bool(waiter_alive(folder) or session_alive(folder))
+
+    def public_agents(self):
+        return [agent.public(self.is_open(agent)) for agent in self.agents.values()]
 
     # ---- IPC server -------------------------------------------------------------------------
     async def start(self, socket_path):
@@ -399,7 +415,7 @@ class Spoke:
                 continue
             if agent.conn is None and agent.session_id in continues:
                 continue  # a closed session this one continues (Claude Code gave it a new ID): it takes the name over
-            state = 'open' if agent.conn else 'closed'
+            state = 'open' if self.is_open(agent) else 'closed'
             raise ProtocolError('name_taken', f'"{name}" is already used by {agent.id} ({state}). Rename this session '
                                 f'(/rename), or free the name with `agent-link unregister {agent.id}`.')
 
@@ -414,13 +430,14 @@ class Spoke:
         if agent is None:
             raise ProtocolError('not_found', f'no session {identifier} on {self.host}')
         self.store.forget_agent(identifier)
+        was = 'open' if self.is_open(agent) else 'closed'
         stop_waiter(self.box.folder(identifier))
         if agent.conn:
             agent.conn.agent = None
             self.spawn(self._notify_withdrawn(agent.conn, reason))
         self.log('agent_removed', agent=identifier, reason=reason)
         self.presence_changed()
-        return {'removed': identifier, 'was': 'open' if agent.conn else 'closed'}
+        return {'removed': identifier, 'was': was}
 
     def hand_over(self, agent, conn):
         """Another connection takes over this registration: tell the one holding it, which stops registering."""
@@ -480,7 +497,7 @@ class Spoke:
         now = now or time.time()
         opened, active = now - self.config.offline_expiry_days * 86400, now - self.config.idle_expiry_days * 86400
         for agent in [a for a in self.agents.values()
-                      if a.conn is None and (a.last_seen < opened or a.last_message < active)]:
+                      if (a.last_seen < opened or a.last_message < active) and not self.is_open(a)]:
             self.remove_agent(agent.id, reason='expired')
 
     def tidy_boxes(self, now=None):
@@ -505,8 +522,9 @@ class Spoke:
         row = self.store.agent_for_session(session_id)
         if not row:
             return None
-        return {**{k: row[k] for k in ('name', 'tool', 'delivery')},
-                'box': str(self.box.folder(row['id']))}
+        agent = self.agents.get(row['id'])
+        return {**{k: row[k] for k in ('name', 'tool', 'delivery')}, 'box': str(self.box.folder(row['id'])),
+                'connected': bool(agent and agent.conn)}  # whether an MCP server holds this registration now
 
     def register(self, conn, frame):
         tool, name = check_tool(frame.get('tool')), check_name(frame.get('name'))
@@ -616,9 +634,9 @@ class Spoke:
             except ProtocolError as error:
                 self.log('push_failed', id=message['id'], to=agent.id, code=error.code)
         if status is None:
-            # Mailbox fallback: closed session, box-only session, or a failed push.
+            # Mailbox: a box-only session or a failed push (stored: the session is open), or a closed session.
             self.box.put(message)
-            status = 'stored' if agent.conn else 'stored_offline'
+            status = 'stored' if self.is_open(agent) else 'stored_offline'
         self.store.remember(message, status)
         self.mark_message(agent)
         self.log('delivered', id=message['id'], to=agent.id, status=status, **({'turn': turn} if turn else {}))
@@ -626,7 +644,7 @@ class Spoke:
 
     # ---- presence ---------------------------------------------------------------------------
     def presence(self):
-        return {'op': 'presence', 'agents': [a.public() for a in self.agents.values()]}
+        return {'op': 'presence', 'agents': self.public_agents()}
 
     def presence_changed(self):
         if self.link:

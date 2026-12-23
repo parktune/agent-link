@@ -82,6 +82,37 @@ class MailboxTests(Environment):
         self.assertEqual(await boxed.box(), [])  # moved to received/read/
         self.assertTrue(list((self.root / 'gpu1/box/codex-boxed/received/read').glob('*.md')))
 
+    async def test_a_claude_session_without_its_mcp_server_is_open_while_its_hook_process_lives(self):
+        from agent_link.box import note_session, session_alive
+        spoke = await self.server('gpu1', allow_origination='host')
+        a = await self.session('gpu1', 'claude', 'alpha')
+        for tool in ('claude', 'codex'):
+            lost = await self.session('gpu1', tool, 'head', delivery='box')
+            await lost.stop()  # its MCP server is gone; the session itself may still be open
+            self.sessions.remove(lost)
+        await until(lambda: not any(agent.conn for agent in spoke.agents.values() if agent.name == 'head'))
+        status = lambda: {agent['id']: agent['status'] for agent in spoke.public_agents()}['gpu1:claude:head']
+        folder = spoke.box.folder('gpu1:claude:head')
+        self.assertEqual(((await a.send('claude:head', '1'))['status'], status()), ('stored_offline', 'offline'))
+
+        note_session(folder, os.getpid())  # what the hook leaves each time it starts: the Claude process it runs in
+        self.assertEqual(session_alive(folder), os.getpid())
+        self.assertEqual(((await a.send('claude:head', '2'))['status'], status()), ('stored', 'online'))
+        self.assertEqual(spoke.presence()['agents'], spoke.public_agents())  # what the hub and `status` show
+        spoke.agents['gpu1:claude:head'].last_seen -= 99 * 86400
+        spoke.expire()
+        self.assertIn('gpu1:claude:head', spoke.agents)  # open: never expires
+        with self.assertRaisesRegex(Exception, r'name_taken.*\(open\)'):
+            await self.session('gpu1', 'claude', 'head', session_id='another-session')
+
+        (folder.parent / 'watch.session').write_text(f'{os.getpid()} 1\n')  # that PID now belongs to a later process
+        self.assertEqual(((await a.send('claude:head', '3'))['status'], status()), ('stored_offline', 'offline'))
+        (folder.parent / 'watch.session').write_text('999999999 5\n')  # the Claude process ended
+        self.assertEqual((await a.send('claude:head', '4'))['status'], 'stored_offline')
+        with mock.patch('agent_link.spoke.waiter_alive', return_value=4242):  # a hook waiting for mail: open too
+            self.assertEqual(((await a.send('claude:head', '5'))['status'], status()), ('stored', 'online'))
+            self.assertEqual((await a.send('codex:head', '6'))['status'], 'stored_offline')  # Claude's hook only
+
     async def test_registry_survives_daemon_restart_so_mail_still_arrives(self):
         spoke = await self.server('gpu1', allow_origination='host')
         await self.session('gpu1', 'claude', 'beta')

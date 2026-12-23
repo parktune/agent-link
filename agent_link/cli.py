@@ -14,8 +14,8 @@ import sys
 import time
 import uuid
 
-from .box import (REPO_ROOT, Box, Stopped, default_box_root, note_handed_over, read_unread, recover_lost, wait_for_mail,
-                  watch_enabled)
+from .box import (REPO_ROOT, Box, Stopped, default_box_root, note_handed_over, note_session, read_unread, recover_lost,
+                  wait_for_mail, watch_enabled)
 from .client import SpokeClient
 from .endpoint import relay
 from .hub import CONNECT_TIMEOUT, Hub, HubStore, SSHTransport, close_process, handshake, hub_identity, transport_for
@@ -511,6 +511,7 @@ def claude_hook_watch(socket_path=None, wait_registration=60, interval=2.0):
         if Path(agent['box']) == box:
             return 0  # stopped for good: the watch was turned off or the session withdrawn
         box = Path(agent['box'])
+        note_session(box)  # the daemon tells from it that this session is open, even without its MCP server
         if not watch_enabled(box):
             return 0
         recover_lost(box)  # what the last hook handed over but the session never took in is unread again
@@ -633,7 +634,7 @@ async def status(spoke):
     hub = spoke.link.info if spoke.link else None
     return {'op': 'status', 'role': 'spoke', 'host': spoke.host, 'pid': os.getpid(), 'hub_connected': spoke.link is not None,
             'hub': readable(hub) if hub else None, 'enrolled_hubs': [readable(h) for h in spoke.store.enrolled_hubs()],
-            'outbox': spoke.store.outbox_stats(), 'agents': [a.public() for a in spoke.agents.values()],
+            'outbox': spoke.store.outbox_stats(), 'agents': spoke.public_agents(),
             'others': spoke.directory}
 
 
