@@ -72,6 +72,7 @@ class Adapter:
                 'or the /rename session name); messages go to the mailbox'}
 
     async def inject(self, message):
+        """Push a message into this session. For Codex, returns how it went in (see CodexQueue)."""
         if self.tool == 'claude':
             if not self.channel or not self.notify:
                 raise ProtocolError('inject_failed', 'channel not enabled for this session')
@@ -81,7 +82,8 @@ class Adapter:
             if not self.thread:
                 raise ProtocolError('inject_failed', 'codex thread unknown')
             try:
-                await self.codex(self.thread, codex_envelope(message))
+                # A request is an instruction: it stops the turn that is running. A reply waits for it to end.
+                return await self.codex(self.thread, codex_envelope(message), message.get('type') == 'request')
             except (RuntimeError, OSError) as error:
                 raise ProtocolError('inject_failed', str(error)) from None
 
@@ -233,6 +235,10 @@ class Adapter:
         if not name:
             # Default: the name the user gave this session with /rename.
             name = self.session_name()
+            if not name and self.thread and self.client.connected:
+                # Opened again by `agent-link codex resume`: a thread without a /rename name keeps its registration.
+                found = (await self.client.request('lookup', session_id=self.thread)).get('agent')
+                name = found['name'] if found and found['tool'] == self.tool else None
             if not name:
                 raise ProtocolError('invalid', 'this session has no /rename name; pass a name')
             if not NAME.fullmatch(name):
@@ -286,7 +292,7 @@ class Adapter:
         if name == 'send_message':
             reply = await self.client.request('send', to=args['to'], content=args['content'],
                                               type=args.get('type') or 'request', in_reply_to=args.get('in_reply_to') or None)
-            return {k: reply[k] for k in ('id', 'status', 'route') if k in reply}
+            return {k: reply[k] for k in ('id', 'status', 'turn', 'route') if k in reply}
         if name == 'check_box':
             reply = await self.client.request('receive', limit=args.get('limit', 20))
             result = {'box': reply['box'], 'messages': reply['messages'],
@@ -322,7 +328,8 @@ TOOLS = [
      {'filter': {'type': 'string'}}, []),
     ('send_message', 'Send a message to another agent and return immediately with its message_id and status '
      '(delivered = pushed into the open session, stored/stored_offline = saved to its mailbox, queued = hub not '
-     'reachable yet). `to` is host:tool:name, tool:name or name. Use type="reply" with in_reply_to to answer a request. '
+     'reachable yet). For a Codex receiver `turn` says how it went in: interrupted (its running turn was stopped '
+     'for this message), started (it was idle) or queued (it reads the message when its running turn ends). `to` is host:tool:name, tool:name or name. Use type="reply" with in_reply_to to answer a request. '
      'Write `content` as normal sentences with normal spacing and punctuation, in the user\'s language; keep it short '
      'by saying less, never by dropping spaces or squeezing words, IDs and numbers together.',
      {'to': {'type': 'string'}, 'content': {'type': 'string'},

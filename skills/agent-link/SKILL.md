@@ -33,7 +33,7 @@ Call `whoami`.
    - If nothing matches, or several do, show the candidates and ask the user. Never guess.
 2. Call `send_message(to=<ID>, content=<message>)`. Write the content as a clear, self-contained request: the receiver has none of this conversation. Write normal sentences with normal spacing and punctuation, in the language the user is using; keep it short by saying less, not by squeezing words together or dropping spaces, because the receiver and the user both have to read it. Never include secrets, tokens or credentials.
 3. Report the `message_id` and status in one line, then continue with your work. Do not wait for the answer; it arrives later.
-   - `delivered`: pushed into the open session.
+   - `delivered`: pushed into the open session. For a Codex receiver the result also has `turn`: `interrupted` (a request stops the turn it was running and runs at once), `started` (it was idle), `queued` (it reads the message when its running turn ends: a reply, or a session that cannot be interrupted).
    - `stored` / `stored_offline`: saved to the receiver's mailbox (it was not reachable live, or is closed).
    - `queued`: this server cannot reach the hub right now; it is sent when the hub reconnects.
    - Errors: `not_found` (that session is not registered yet), `ambiguous` (several sessions match; the error lists their full IDs: ask the user which one, then send to that full ID), `offline` (that host is not connected), `origination_denied` (this server only allows replies), `too_large`.

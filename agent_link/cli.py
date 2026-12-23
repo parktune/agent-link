@@ -1039,10 +1039,40 @@ def open_claude(action=None, target=None, extra=()):
     return launch(['claude', *mode, *extra], name=name)
 
 
-def open_codex(action=None, target=None, extra=()):
-    """Run codex registered with agent-link. The thread is known up front, so messages are queued into it.
+def codex_daemon_ready():
+    """Whether Codex's app-server daemon runs (started if need be), so `codex` opens as a terminal on it."""
+    try:
+        return subprocess.run(['codex', 'app-server', 'daemon', 'start'], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
-    Codex passes only some environment to MCP servers, so the registration hints go in as config overrides.
+
+def register_in_background(thread, name=''):
+    """A detached child registers the session once Codex has it open; this process goes on to become codex."""
+    executable = shutil.which('codex') or 'codex'  # the codex this command is about to become, whatever PATH is later
+    if os.fork():
+        return
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for descriptor in (0, 1, 2):
+            os.dup2(null, descriptor)
+        from .codex_app import register_when_open
+        register_when_open(thread, name, executable)
+    finally:
+        os._exit(0)
+
+
+def open_codex(action=None, target=None, extra=()):
+    """Run codex registered with agent-link, as a terminal on Codex's app-server daemon.
+
+    On the daemon another client can reach the session's thread, which is what lets a request stop the turn that
+    is running (codex_app.start_turn). The daemon starts a thread's MCP servers only when first used and gives
+    them no hint from this command line, so a child of this command has the session registered once it is open.
+
+    Without the daemon (an older Codex) the session runs its own engine as before: the hints go in as config
+    overrides, because Codex passes only some environment to MCP servers, and messages wait in the queue.
     """
     from .sessions import codex_session_name, find_codex_sessions, latest_codex_session
     if not shutil.which('codex'):
@@ -1062,16 +1092,26 @@ def open_codex(action=None, target=None, extra=()):
         session = latest_codex_session(os.getcwd())
         if not session:
             raise SystemExit(f'No Codex session ran in {os.getcwd()} yet. Use `agent-link codex resume <name>`.')
+    daemon = codex_daemon_ready()
     env = [('AGENT_LINK_REGISTER', name)] + ([('AGENT_LINK_THREAD', session['id'])] if session else [])
-    overrides = [part for key, value in env for part in ('-c', f'mcp_servers.agent-link.env.{key}={json.dumps(value)}')]
+    # A config override makes Codex run its own engine instead of using the daemon, so there are none with it.
+    overrides = [] if daemon else \
+        [part for key, value in env for part in ('-c', f'mcp_servers.agent-link.env.{key}={json.dumps(value)}')]
     if session:
-        from .codex_app import CodexAppError, check_thread_available
+        from .codex_app import CodexAppError, check_thread_available, thread_loaded
         try:
             check_thread_available(session['id'])
         except CodexAppError as error:
-            raise SystemExit(str(error)) from None
+            # The daemon itself holding the thread is no obstacle: this terminal joins it there.
+            if not (daemon and thread_loaded(session['id'])):
+                raise SystemExit(str(error)) from None
         mode = ['resume', session['id']]
-        say_err('messages are queued into this session (codex queue).')
+        if daemon:
+            register_in_background(session['id'], target if action == 'register' else '')
+            say_err('messages go straight into this session; a request stops the turn that is running.')
+        else:
+            say_err('messages are queued into this session (codex queue) and wait for the running turn to end: '
+                    'the Codex app-server daemon is not available.')
     else:
         mode = ['resume'] if action == 'resume' else []
         say_err('the thread is not known yet, so messages go to the mailbox until you run $agent-link once in the '

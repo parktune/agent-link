@@ -457,7 +457,8 @@ class Hub:
                 reply = await link.deliver(message, self.config.deliver_timeout)
                 if reply['op'] == 'error':
                     raise ProtocolError(reply.get('code') or 'offline', reply.get('detail', ''))
-                result = {'id': message['id'], 'status': reply.get('status', 'delivered')}
+                result = {'id': message['id'], 'status': reply.get('status', 'delivered'),
+                          **({'turn': reply['turn']} if reply.get('turn') else {})}
         except ProtocolError as error:
             self.store.record(meta, f'{origin}->{host}', error.code)
             self.log('route_failed', id=message['id'], to=message['to'], code=error.code)

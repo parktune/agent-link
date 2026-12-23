@@ -303,6 +303,10 @@ class ResumeTests(unittest.TestCase):
                             f'if sys.argv[1:3] == ["agents", "--json"]:\n'
                             f'    print(json.dumps(agents))\n'
                             f'    sys.exit()\n'
+                            # The Codex app-server daemon is there only when a test makes the `daemon` file.
+                            f'if sys.argv[1:2] == ["app-server"]:\n'
+                            f'    sys.exit(0 if sys.argv[2:4] == ["daemon", "start"] '
+                            f'and os.path.exists({str(self.root / "daemon")!r}) else 1)\n'
                             # Like Claude Code 2.1.318: attach matches the start of a background job ID (8 hex digits).
                             f'if sys.argv[1:2] == ["attach"] and not [a for a in agents if a.get("kind") == "background" '
                             f'and (a.get("id") or a.get("sessionId", "")[:8]).startswith(sys.argv[2])]:\n'
@@ -507,11 +511,52 @@ class ResumeTests(unittest.TestCase):
         with open(self.root / 'codex/session_index.jsonl', 'a') as index:
             index.write(json.dumps({'id': thread, 'thread_name': title}) + '\n')
 
+    def test_codex_opens_on_the_app_server_daemon_without_config_overrides(self):
+        # An override makes Codex run its own engine, where nothing outside can stop a turn.
+        thread = '01a19a66-0c39-7fc2-a63e-6d7604dcebb9'
+        self.codex_thread(thread, 'trainer', self.work)
+        (self.root / 'daemon').touch()
+        result, ran = self.run_cli('codex', 'resume', 'trainer', '--', '--model', 'gpt-5')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(ran['argv'], ['resume', thread, '--model', 'gpt-5'])
+        self.assertIn('stops the turn', result.stderr)
+        _, ran = self.run_cli('codex', 'resume')
+        self.assertEqual(ran['argv'], ['resume'])
+
+    def test_codex_on_the_daemon_is_registered_by_a_helper_and_may_join_a_thread_the_daemon_holds(self):
+        from unittest import mock
+        from agent_link import cli, codex_app
+        thread = '33333333-0000-0000-0000-000000000000'
+        held = codex_app.CodexAppError('open in another app')
+        os.environ['CODEX_HOME'] = str(self.root / 'codex')
+        try:
+            with mock.patch.object(codex_app, 'create_named_thread', return_value=thread), \
+                    mock.patch.object(cli, 'launch') as launch, mock.patch.object(cli.shutil, 'which', return_value='codex'), \
+                    mock.patch.object(cli.service, 'alive', return_value=False), \
+                    mock.patch.object(cli, 'codex_daemon_ready', return_value=True), \
+                    mock.patch.object(cli, 'register_in_background') as helper, \
+                    mock.patch.object(cli.os, 'chdir'), \
+                    mock.patch.object(codex_app, 'check_thread_available', side_effect=held), \
+                    mock.patch.object(codex_app, 'thread_loaded', return_value=True) as loaded:
+                cli.agent_link(['codex', 'register', 'trainer'])
+                self.assertEqual(launch.call_args.args[0], ['codex', 'resume', thread])
+                helper.assert_called_once_with(thread, 'trainer')
+                self.codex_thread(thread, 'trainer', self.work)
+                cli.agent_link(['codex', 'resume', 'trainer'])
+                self.assertEqual(helper.call_args.args, (thread, ''))  # its /rename name, or the one it had
+                loaded.return_value = False  # another app holds it, not the daemon
+                with self.assertRaisesRegex(SystemExit, 'open in another app'):
+                    cli.agent_link(['codex', 'resume', 'trainer'])
+        finally:
+            del os.environ['CODEX_HOME']
+
     def test_codex_resume_by_name_passes_the_thread_to_the_mcp_server(self):
+        # Without the daemon (an older Codex): the session runs its own engine and gets the hints as overrides.
         thread = '01a19a66-0c39-7fc2-a63e-6d7604dcebb9'
         self.codex_thread(thread, 'trainer', self.work)
         result, ran = self.run_cli('codex', 'resume', 'trainer', '--', '--model', 'gpt-5')
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('wait for the running turn to end', result.stderr)
         self.assertEqual(ran['argv'], ['-c', 'mcp_servers.agent-link.env.AGENT_LINK_REGISTER="1"',
                                        '-c', f'mcp_servers.agent-link.env.AGENT_LINK_THREAD="{thread}"',
                                        'resume', thread, '--model', 'gpt-5'])
@@ -527,6 +572,7 @@ class ResumeTests(unittest.TestCase):
         try:
             with mock.patch.object(codex_app, 'create_named_thread', return_value=thread) as create, \
                     mock.patch.object(cli, 'launch') as launch, mock.patch.object(cli.shutil, 'which', return_value='codex'), \
+                    mock.patch.object(cli, 'codex_daemon_ready', return_value=False), \
                     mock.patch.object(cli.service, 'alive', return_value=False):
                 cli.agent_link(['codex', 'register', 'trainer'])
             self.assertEqual(create.call_args.args[0], 'trainer')
@@ -649,6 +695,108 @@ class CodexAppTests(unittest.TestCase):
                              ['thread/unsubscribe', 'thread/read', 'thread/read'])
             with self.assertRaisesRegex(CodexAppError, 'codex app-server daemon start'):
                 create_named_thread('x', '/work', executable='false')
+
+    def daemon(self, status='idle', turn=None, known=True):
+        """An app-server daemon with one thread: its calls, and a class to use in place of AppServer."""
+        from agent_link.codex_app import AppServer, CodexAppError
+        state = {'status': status, 'turn': turn, 'calls': [], 'opened': 0}
+
+        class Daemon(AppServer):
+            def __init__(self, *args):
+                state['opened'] += 1
+                if state.get('down'):
+                    raise CodexAppError('cannot reach the Codex app-server daemon')
+
+            def close(self):
+                pass
+
+            def call(self, method, params):
+                state['calls'].append((method, params))
+                if method == 'thread/read':
+                    if not known:
+                        raise CodexAppError('thread/read: thread not loaded')
+                    return {'thread': {'status': {'type': state['status']}}}
+                if method == 'thread/turns/list':
+                    return {'data': [{'id': state['turn'], 'status': 'inProgress'}] if state['turn'] else
+                            [{'id': 'old', 'status': 'completed'}]}
+                if method == 'turn/interrupt':
+                    if state.get('ended'):
+                        raise CodexAppError('turn/interrupt: no active turn')
+                    state.update(status='idle', turn=None)
+                return state.get('answer', {})
+        return state, Daemon
+
+    def test_a_request_stops_the_running_turn_and_starts_its_own(self):
+        from unittest import mock
+        from agent_link import codex_app
+        thread = '01a19a66-0c39-7fc2-a63e-6d7604dcebb9'
+        start = {'threadId': thread, 'input': [{'type': 'text', 'text': 'stop that'}]}
+        state, daemon = self.daemon('active', 'turn-7')
+        with mock.patch.object(codex_app, 'AppServer', daemon):
+            self.assertEqual(codex_app.start_turn(thread, 'stop that', True), 'interrupted')
+        self.assertEqual([c for c in state['calls'] if c[0].startswith('turn/')],
+                         [('turn/interrupt', {'threadId': thread, 'turnId': 'turn-7'}), ('turn/start', start)])
+        # The turn ended by itself between the look and the interrupt: the message still starts.
+        state, daemon = self.daemon('active', 'turn-7')
+        state['ended'] = True
+        with mock.patch.object(codex_app, 'AppServer', daemon), mock.patch.object(daemon, 'wait_idle'):
+            self.assertEqual(codex_app.start_turn(thread, 'stop that', True), 'interrupted')
+        self.assertEqual(state['calls'][-1], ('turn/start', start))
+
+    def test_an_idle_thread_starts_at_once_and_a_reply_never_interrupts(self):
+        from unittest import mock
+        from agent_link import codex_app
+        thread = '01a19a66-0c39-7fc2-a63e-6d7604dcebb9'
+        for urgent in (True, False):
+            state, daemon = self.daemon('idle')
+            with mock.patch.object(codex_app, 'AppServer', daemon):
+                self.assertEqual(codex_app.start_turn(thread, 'hello', urgent), 'started')
+            self.assertEqual([c[0] for c in state['calls']], ['thread/read', 'turn/start'])
+        state, daemon = self.daemon('active', 'turn-7')
+        with mock.patch.object(codex_app, 'AppServer', daemon):
+            self.assertIsNone(codex_app.start_turn(thread, 'an answer', False))  # `codex queue`: after the turn
+        self.assertNotIn('turn/interrupt', [c[0] for c in state['calls']])
+        self.assertNotIn('turn/start', [c[0] for c in state['calls']])
+
+    def test_a_thread_the_daemon_does_not_run_is_left_to_the_queue(self):
+        from unittest import mock
+        from agent_link import codex_app
+        thread = '01a19a66-0c39-7fc2-a63e-6d7604dcebb9'
+        for options in ({'status': 'notLoaded'}, {'known': False}, {'status': 'systemError'}):
+            state, daemon = self.daemon(**options)
+            with mock.patch.object(codex_app, 'AppServer', daemon):
+                self.assertIsNone(codex_app.start_turn(thread, 'hello', True))
+                self.assertFalse(codex_app.thread_loaded(thread) if options != {'status': 'systemError'} else False)
+            self.assertEqual({c[0] for c in state['calls']}, {'thread/read'})
+        state, daemon = self.daemon()
+        with mock.patch.object(codex_app, 'AppServer', daemon):
+            self.assertIsNone(codex_app.start_turn('trainer', 'hello', True))  # a /rename name, not a thread ID
+            self.assertTrue(codex_app.thread_loaded(thread))
+        self.assertEqual(len(state['calls']), 1)
+
+    def test_the_helper_registers_the_session_once_its_thread_is_open(self):
+        from unittest import mock
+        from agent_link import codex_app
+        thread = '01a19a66-0c39-7fc2-a63e-6d7604dcebb9'
+        state, daemon = self.daemon('notLoaded')
+
+        def opened(seconds):  # the terminal opens the thread while the helper waits
+            state['status'] = 'idle'
+        with mock.patch.object(codex_app, 'AppServer', daemon), mock.patch.object(codex_app.time, 'sleep', opened):
+            self.assertTrue(codex_app.register_when_open(thread, 'trainer'))
+        self.assertEqual(state['calls'][-1], ('mcpServer/tool/call', {
+            'threadId': thread, 'server': 'agent-link', 'tool': 'register',
+            'arguments': {'thread_id': thread, 'name': 'trainer'}}))
+        state, daemon = self.daemon('idle')
+        state['answer'] = {'isError': True, 'content': []}  # no /rename name and none registered before
+        with mock.patch.object(codex_app, 'AppServer', daemon):
+            self.assertFalse(codex_app.register_when_open(thread))
+        self.assertEqual(state['calls'][-1][1]['arguments'], {'thread_id': thread})
+        state, daemon = self.daemon()
+        state['down'] = True
+        with mock.patch.object(codex_app, 'AppServer', daemon), mock.patch.object(codex_app.time, 'sleep'):
+            self.assertFalse(codex_app.register_when_open(thread))
+        self.assertEqual(state['opened'], 10)  # gives up instead of trying for minutes
 
     def test_release_times_out_if_thread_stays_loaded(self):
         from unittest import mock

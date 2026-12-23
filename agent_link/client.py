@@ -78,8 +78,8 @@ class SpokeClient:
         try:
             if not self.on_deliver:
                 raise ProtocolError('inject_failed', 'no session adapter')
-            await self.on_deliver(message)
-            answer = {'op': 'delivered', 'id': message.get('id')}
+            how = await self.on_deliver(message)
+            answer = {'op': 'delivered', 'id': message.get('id'), **({'turn': how} if how else {})}
         except ProtocolError as error:
             answer = error.frame(id=message.get('id'))
         except Exception as error:  # injection failures fall back to the mailbox on the daemon side

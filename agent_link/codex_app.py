@@ -4,15 +4,22 @@ Codex has no flag that names a new session at start, and a new session's thread 
 runs. The app-server daemon (the one `codex queue` uses) can do both: `thread/start` creates the thread and
 returns its ID, `thread/name/set` gives it the name (as /rename would). `codex resume <ID>` then opens it.
 `codex app-server proxy` carries a WebSocket session to the daemon over stdio; this speaks just enough of it.
+
+A session opened with plain `codex` is a terminal on a thread that this daemon runs, so another client can act
+on it: `start_turn` stops the turn that is running and starts one with a message (`codex queue` can only wait
+for the turn to end), and `register_when_open` has the thread's agent-link MCP server register the session.
 """
 import base64
 import json
 import os
 from pathlib import Path
+import re
 import select
 import struct
 import subprocess
 import time
+
+THREAD_ID = re.compile(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
 
 
 class CodexAppError(RuntimeError):
@@ -136,6 +143,24 @@ class AppServer:
         for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
             stream.close()
 
+    def status(self, thread):
+        """'idle' or 'active' for a thread the daemon runs; 'notLoaded' for any other (also one it cannot read)."""
+        try:
+            result = self.call('thread/read', {'threadId': thread, 'includeTurns': False})
+        except CodexAppError:
+            return 'notLoaded'
+        return ((result.get('thread') or {}).get('status') or {}).get('type') or 'notLoaded'
+
+    def active_turn(self, thread):
+        """ID of the turn that is running in the thread, or None."""
+        turns = self.call('thread/turns/list', {'threadId': thread, 'limit': 3}).get('data') or []
+        return next((turn['id'] for turn in turns if turn.get('status') == 'inProgress'), None)
+
+    def wait_idle(self, thread, limit):
+        deadline = time.monotonic() + limit
+        while self.status(thread) == 'active' and time.monotonic() < deadline:
+            time.sleep(0.1)
+
     def release_thread(self, thread):
         """Wait for the daemon to relinquish its writer lock before a CLI resumes it."""
         self.call('thread/unsubscribe', {'threadId': thread})
@@ -148,6 +173,81 @@ class AppServer:
                 raise CodexAppError(f'Codex thread {thread} is still loaded in the app-server; '
                                     'wait for it to close before resuming it')
             time.sleep(0.05)
+
+
+def start_turn(thread, text, interrupt, executable='codex', timeout=10):
+    """Start a turn with `text` in a thread that the daemon runs, now. Returns 'interrupted' or 'started'.
+
+    `interrupt` stops the turn that is running first. A command that turn was waiting for keeps running in the
+    background (Codex lists it under /ps), so stopping a turn does not kill a long job. After an interrupt Codex
+    holds back the thread's queue (`codex queue`) until a turn ends, so the message is started as a turn itself;
+    that also puts it ahead of what is queued, which follows when the turn ends.
+
+    None means `codex queue` is the way to deliver: the daemon does not run the thread (a terminal that runs its
+    own engine, or a closed session), or a turn is running and `interrupt` is off.
+    """
+    if not THREAD_ID.fullmatch(thread or ''):
+        return None  # a /rename name: only `codex queue` resolves it
+    server = AppServer(executable, timeout)
+    try:
+        status = server.status(thread)
+        if status not in ('idle', 'active'):
+            return None
+        turn = server.active_turn(thread) if status == 'active' else None
+        if turn and not interrupt:
+            return None
+        if turn:
+            try:
+                server.call('turn/interrupt', {'threadId': thread, 'turnId': turn})
+            except CodexAppError:
+                pass  # the turn ended by itself meanwhile
+            server.wait_idle(thread, 5)
+        # While a turn runs (one that started this instant), turn/start adds the text to that turn instead.
+        server.call('turn/start', {'threadId': thread, 'input': [{'type': 'text', 'text': text}]})
+        return 'interrupted' if turn else 'started'
+    finally:
+        server.close()
+
+
+def thread_loaded(thread, executable='codex'):
+    """Whether the daemon runs the thread now (a terminal opened with plain `codex` has it open, or just had)."""
+    try:
+        server = AppServer(executable, 10)
+    except (CodexAppError, OSError):
+        return False
+    try:
+        return server.status(thread) != 'notLoaded'
+    finally:
+        server.close()
+
+
+def register_when_open(thread, name='', executable='codex', wait=180, pause=1.0):
+    """Register a session with agent-link once a terminal has its thread open in the daemon.
+
+    The daemon starts a thread's MCP servers only when one of their tools is first used and passes them no hint
+    from the command line, so the launcher asks for the `register` call itself. True when the call went through.
+    """
+    arguments = {'thread_id': thread, **({'name': name} if name else {})}
+    deadline, server, failures = time.monotonic() + wait, None, 0
+    try:
+        while time.monotonic() < deadline and failures < 10:  # the daemon was up a moment ago: 10 misses, it is gone
+            try:
+                server = server or AppServer(executable, 20)
+                if server.status(thread) != 'notLoaded':
+                    result = server.call('mcpServer/tool/call', {'threadId': thread, 'server': 'agent-link',
+                                                                 'tool': 'register', 'arguments': arguments})
+                    return not result.get('isError')
+                failures = 0
+            except (CodexAppError, OSError):
+                failures += 1
+                if server:
+                    server.close()
+                server = None
+            time.sleep(pause)
+        return False
+    finally:
+        if server:
+            server.close()
 
 
 def create_named_thread(name, cwd, executable='codex'):

@@ -13,6 +13,7 @@
 | M0-2a | 감시 끄기·켜기·철회 | B에서 `/agent-link 박스 감시 꺼` 후 다시 B로 보내고, `/agent-link 박스 감시 켜` 후 한 번 더 보낸다. 끝으로 `/agent-link 등록 철회` | off 동안은 박스에만 쌓이고 B가 깨지 않는다. on 하면 다음 턴부터 hook이 다시 감시한다. 철회 후 B로 보내면 B는 다시 자동 등록되지 않는다 |
 | M0-3 | `CLAUDE_CODE_SESSION_ID` | M0-1 세션에서 `/mcp`로 agent-link를 다시 연결한다 | 다시 묻지 않고 같은 이름으로 복구된다(주입될 때만) |
 | M0-4 | Codex `codex queue` 주입 | Codex를 열고 `$agent-link`를 한 번 써서 등록한다. 스킬이 `printenv CODEX_THREAD_ID`를 시도한다. 다른 세션에서 그 Codex로 보낸다 | Codex TUI에 `[agent-link] request ...` 메시지가 들어가 처리된다. 안 되면 `stored` + 박스 파일 |
+| M0-4a | Codex 턴 중단 | `agent-link codex register <이름>`으로 연 Codex에서 `sleep 300`을 실행시켜 턴을 붙잡아 둔다. 다른 세션에서 그 Codex로 request를 보낸다 | `send_message` 결과가 `delivered`, `turn: interrupted`. Codex 화면에 "Conversation interrupted"가 뜨고 받은 메시지가 바로 실행된다. `sleep`은 백그라운드로 남는다(`/ps`). reply를 보내면 `turn: queued`이고 턴이 끝난 뒤 읽힌다 |
 | M0-5 | Codex 스레드 미상 | `CODEX_THREAD_ID`가 비어 있으면 `/rename trainer` 후 이름으로 등록한다 | M0-4와 같다 |
 | M0-5a | Codex 새 스레드 점유 해제 | `agent-link codex register <새 이름>`을 실행한다 | 데몬에서 이름을 지정한 뒤 언로드를 확인하고 TUI가 즉시 열린다. 다른 앱에서 열려 있다는 오류가 없어야 한다. 자동 회귀 테스트: `CodexAppTests` |
 | M0-6 | 조직 정책 | Team/Enterprise 계정이면 M0-1에서 `blocked by org policy`가 나오는지 본다 | 나오면 관리자가 `channelsEnabled`를 켜야 한다. 그동안은 박스로 동작한다 |

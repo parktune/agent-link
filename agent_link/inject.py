@@ -145,12 +145,26 @@ def codex_envelope(message):
 
 
 class CodexQueue:
-    """`codex queue` adds a user message to a live session (by thread UUID or exact session name)."""
+    """Put a user message into a live Codex session (by thread UUID or exact session name).
 
-    def __init__(self, executable='codex', timeout=60):
-        self.executable, self.timeout = executable, timeout
+    Where the Codex app-server daemon runs the thread, the message starts a turn at once; an `urgent` one stops
+    the turn that is running first (codex_app.start_turn). Otherwise `codex queue` adds it to the session's
+    queue, which Codex works through when the running turn ends. Returns how the message went in:
+    'interrupted', 'started' or 'queued'.
+    """
 
-    async def __call__(self, thread, text):
+    def __init__(self, executable='codex', timeout=60, direct=True):
+        self.executable, self.timeout, self.direct = executable, timeout, direct
+
+    async def __call__(self, thread, text, urgent=False):
+        if self.direct:
+            from .codex_app import CodexAppError, start_turn
+            try:
+                how = await asyncio.to_thread(start_turn, thread, text, urgent, self.executable)
+            except (CodexAppError, OSError):
+                how = None  # no daemon, or one that does not know these calls: the queue still works
+            if how:
+                return how
         # `=` forms keep the target and text from ever being parsed as options.
         process = await asyncio.create_subprocess_exec(
             # Delivery must not open a closed thread in the daemon: doing so
@@ -166,3 +180,4 @@ class CodexQueue:
         if process.returncode:
             detail = (stderr or stdout).decode('utf-8', errors='replace').strip()
             raise RuntimeError(detail[-300:] or f'codex queue exited with {process.returncode}')
+        return 'queued'

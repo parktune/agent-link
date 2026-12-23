@@ -79,10 +79,28 @@ class InjectTests(unittest.IsolatedAsyncioTestCase):
             fake.write_text(f'#!{sys.executable}\nimport json, sys\njson.dump(sys.argv[1:], open({str(log)!r}, "w"))\n'
                             'sys.exit(1 if "--thread=gone" in sys.argv else 0)\n')
             fake.chmod(0o700)
-            await CodexQueue(str(fake))('0199-thread', '--resume\n두 줄')
+            self.assertEqual(await CodexQueue(str(fake), direct=False)('0199-thread', '--resume\n두 줄'), 'queued')
             self.assertEqual(json.loads(log.read_text()), ['queue', '--thread=0199-thread', '--message=--resume\n두 줄'])
             with self.assertRaises(RuntimeError):
-                await CodexQueue(str(fake))('gone', 'x')
+                await CodexQueue(str(fake), direct=False)('gone', 'x')
+
+    async def test_codex_message_starts_a_turn_on_the_daemon_and_queues_only_when_it_cannot(self):
+        from unittest import mock
+        from agent_link import codex_app
+        with tempfile.TemporaryDirectory() as root:
+            log, fake = Path(root, 'argv.json'), Path(root, 'codex')
+            fake.write_text(f'#!{sys.executable}\nimport json, sys\njson.dump(sys.argv[1:], open({str(log)!r}, "w"))\n')
+            fake.chmod(0o700)
+            with mock.patch.object(codex_app, 'start_turn', return_value='interrupted') as start:
+                self.assertEqual(await CodexQueue(str(fake))('0199-thread', 'stop', True), 'interrupted')
+            self.assertEqual(start.call_args.args, ('0199-thread', 'stop', True, str(fake)))
+            self.assertFalse(log.exists())  # nothing was queued as well
+            for outcome in ({'return_value': None}, {'side_effect': codex_app.CodexAppError('no daemon')},
+                            {'side_effect': FileNotFoundError('codex')}):
+                with mock.patch.object(codex_app, 'start_turn', **outcome):
+                    self.assertEqual(await CodexQueue(str(fake))('0199-thread', 'later'), 'queued')
+                self.assertEqual(json.loads(log.read_text())[0], 'queue')
+                log.unlink()
 
 
 class AdapterTests(Environment):
@@ -90,8 +108,9 @@ class AdapterTests(Environment):
         await self.server('gpu1', allow_origination='host')
         queued = []
 
-        async def fake_queue(thread, text):
-            queued.append((thread, text))
+        async def fake_queue(thread, text, urgent=False):
+            queued.append((thread, text, urgent))
+            return 'interrupted' if urgent else 'queued'
 
         with_thread = Adapter('codex', self.root / 'gpu1/s.sock', codex=fake_queue)
         without = Adapter('codex', self.root / 'gpu1/s.sock', codex=fake_queue)
@@ -102,9 +121,14 @@ class AdapterTests(Environment):
             await without.register('notes')
             self.assertEqual((with_thread.whoami()['push']['available'], without.whoami()['push']['available']), (True, False))
             sender = await self.session('gpu1', 'claude', 'alpha')
-            self.assertEqual((await sender.send('codex:trainer', 'train'))['status'], 'delivered')
-            self.assertEqual(queued[0][0], '0199-abc')
+            sent = await sender.send('codex:trainer', 'train')
+            # A request is an instruction: it stops the receiver's running turn, and the sender is told so.
+            self.assertEqual((sent['status'], sent['turn']), ('delivered', 'interrupted'))
+            self.assertEqual((queued[0][0], queued[0][2]), ('0199-abc', True))
             self.assertIn('train', queued[0][1])
+            asked = await with_thread.call('send_message', {'to': 'claude:alpha', 'content': 'which run?'})
+            answer = await sender.send('codex:trainer', 'run 7', type='reply', in_reply_to=asked['id'])
+            self.assertEqual((answer['turn'], queued[1][2]), ('queued', False))  # a reply waits for the turn to end
             self.assertEqual((await sender.send('codex:notes', 'note'))['status'], 'stored')
             box = await without.call('check_box', {})
             self.assertEqual([m['content'] for m in box['messages']], ['note'])

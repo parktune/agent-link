@@ -16,7 +16,7 @@ class CodexWriterLockTests(unittest.TestCase):
             with path.open('wb') as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 inode = path.stat().st_ino
-                with mock.patch('agent_link.sessions.find_codex_sessions', return_value=[{'id': 'thread-1', 'cwd': root}]), mock.patch.object(cli.shutil, 'which', return_value='codex'), mock.patch.object(cli.os, 'chdir'), mock.patch.object(cli, 'launch') as launch:
+                with mock.patch('agent_link.sessions.find_codex_sessions', return_value=[{'id': 'thread-1', 'cwd': root}]), mock.patch.object(cli.shutil, 'which', return_value='codex'), mock.patch.object(cli.os, 'chdir'), mock.patch.object(cli, 'codex_daemon_ready', return_value=False), mock.patch.object(cli, 'launch') as launch:
                     with self.assertRaisesRegex(SystemExit, 'open in another app'):
                         cli.open_codex('resume', 'trainer')
                     launch.assert_not_called()

@@ -88,10 +88,10 @@ $agent-link trainer 체크포인트 경로 알려줘
 |---|---|
 | Claude, Channels를 쓸 수 있는 계정 | `agent-link claude resume`이 채널 플래그를 붙여 열어 메시지가 세션에 바로 들어감 |
 | Claude, 조직이 Channels를 막은 Team/Enterprise 계정 | 박스에 저장되고, agent-link hook이 몇 초 안에 세션을 깨움(대화에 프롬프트를 넣지 않음) |
-| Codex | `agent-link codex resume`으로 열면 `codex queue`로 그 대화에 넣음. 안 되면 박스에 쌓이고 `$agent-link`로 확인 |
+| Codex | `agent-link codex resume`으로 열면 메시지가 그 대화에서 바로 실행됨. request는 돌고 있던 턴을 끊고 들어감. 안 되면 박스에 쌓이고 `$agent-link`로 확인 |
 | 닫혀 있는 세션 | 박스에 저장, 다음에 열었을 때 확인 |
 
-Codex 메시지 전송은 `codex queue`만 사용하며 `--resume`으로 닫힌 스레드를 자동으로 열지 않습니다. 자동 재개는 app-server가 스레드의 쓰기 잠금을 잡아 다음 터미널 열기를 막을 수 있기 때문입니다. 닫힌 대화는 사용자가 `agent-link codex resume <이름>`으로 엽니다. 다른 Codex 앱이 이미 쓰기 잠금을 보유하면 실행 전에 안내합니다. 그 앱에서 해당 대화를 닫거나 `/quit`으로 종료한 뒤 다시 시도하세요. 단순 스레드 전환으로 잠금이 해제되지 않을 수 있으며, lock 파일 삭제나 다른 세션 강제 종료는 하지 않습니다.
+**Codex는 request가 오면 하던 턴을 끊습니다(0.16).** agent-link로 보내는 request는 지시라서, 받는 Codex 세션이 턴을 돌리는 중이면 그 턴을 중단하고 메시지를 바로 실행합니다. 화면에는 "Conversation interrupted"와 받은 메시지가 차례로 보입니다. 턴이 기다리던 명령(학습처럼 오래 도는 것)은 죽지 않고 백그라운드로 남아, Codex의 `/ps`에서 보고 `/stop`으로 끕니다. reply는 턴을 끊지 않고 그 턴이 끝난 뒤 읽힙니다. 보낸 쪽의 `send_message` 결과에 `turn`이 붙어 어떻게 들어갔는지 알려 줍니다: `interrupted`(돌던 턴을 끊고 들어감), `started`(쉬고 있어서 바로 시작), `queued`(돌고 있는 턴이 끝나야 읽힘). 이 동작은 Codex app-server daemon이 그 대화를 돌릴 때만 됩니다. `agent-link codex ...`는 daemon을 띄우고 Codex를 그 daemon의 터미널로 엽니다(`-c` 옵션을 붙이면 Codex가 자체 엔진으로 돌아 밖에서 턴을 끊을 수 없으므로 붙이지 않습니다). 세션 등록은 Codex가 대화를 연 직후 agent-link가 daemon을 통해 대신 해 줍니다. `codex`로 직접 연 세션도 daemon에 붙으므로 `$agent-link`로 한 번 등록하면 같습니다. 0.16 전에 연 세션, `-c`를 붙여 연 세션, daemon이 없는 옛 Codex는 전처럼 `codex queue`로 대기열에 넣고 턴이 끝나기를 기다립니다(`turn: queued`). Claude 세션은 밖에서 턴을 끊는 방법이 없어 이 동작이 없습니다. 닫힌 Codex 대화를 자동으로 열지는 않습니다. 닫힌 대화는 사용자가 `agent-link codex resume <이름>`으로 엽니다. daemon이 아닌 다른 Codex 앱이 대화의 쓰기 잠금을 보유하면 실행 전에 안내합니다. 그 앱에서 해당 대화를 닫거나 `/quit`으로 종료한 뒤 다시 시도하세요. 단순 스레드 전환으로 잠금이 해제되지 않을 수 있으며, lock 파일 삭제나 다른 세션 강제 종료는 하지 않습니다.
 
 Channels가 막힌 Claude 세션은 hook이 깨웁니다. Claude Code가 세션 시작과 매 턴 끝에 `agent-link wait-box --hook`을 백그라운드로 띄우고, 새 메일이 오면 그 hook이 메시지 내용을 담아 끝나면서 세션이 깨어납니다. 화면에는 `agent-link: new message`가 뜨고, 세션은 메시지마다 `from <보낸 세션> (<종류>): <내용>` 한 줄을 보여 줍니다(짧은 메시지는 원문 그대로). Channels로 받는 세션은 Claude Code가 `← agent-link: from <보낸 세션> (<종류>): <내용>`을 직접 보여 주므로 세션이 다시 쓰지 않습니다. agent-link에 박스로 등록된 세션이 아니면 hook은 바로 끝납니다. 같은 메일로 두 번 깨우지 않습니다. 깨울 때 Claude 프로세스가 멈춰 있거나(Ctrl+Z) 꺼져 있어 메시지가 세션에 들어가지 못했으면, 다음 hook(턴 종료나 세션 재시작)이 세션 기록에서 그 메시지 ID를 찾지 못해 메시지를 다시 읽지 않은 상태로 돌리고 다시 깨웁니다. hook은 Claude Code가 정한 시간(20일)이 지나면 끝나고 다음 턴이 끝날 때에야 다시 뜨므로, 세션이 그동안 한 번도 쓰이지 않으면 끝나기 1시간 전에 "새 메시지 없음"으로 세션을 한 번 깨워 감시를 다시 겁니다.
 
@@ -118,7 +118,7 @@ agent-link hub remove-host gpu-server-1               # 연결 해제 (서버에
 
 ## 알아두기
 
-- 열린 Codex TUI에 `codex queue`로 메시지가 들어가는지는 아직 실제 세션으로 확인하지 않았습니다.
+- Codex가 턴을 끊은 뒤에는 그 대화의 `codex queue` 대기열이 다음 턴이 끝날 때까지 멈춥니다(Codex 0.180에서 확인). 그래서 agent-link는 턴을 끊은 뒤 메시지를 대기열에 넣지 않고 턴으로 직접 시작합니다. 대기열에 먼저 쌓여 있던 메시지는 그 턴이 끝난 뒤 이어서 실행됩니다.
 - 받은 메시지는 다른 에이전트가 보낸 신뢰할 수 없는 입력으로 다룹니다. 세션의 권한 설정이 실제 경계입니다([SECURITY.md](SECURITY.md)).
 - 운영 상세(전용 계정, 설정 키, 폐기)는 [운영 가이드](docs/operations.md), 프레임은 [프로토콜](docs/protocol.md), 결정 기록은 [ADR](docs/adr/)에 있습니다.
 

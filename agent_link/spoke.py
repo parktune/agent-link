@@ -606,13 +606,13 @@ class Spoke:
         agent = self.agents.get(message['to']) if host == self.host else None
         if agent is None:
             raise ProtocolError('not_found', f'no session {message["to"]}')
-        status = None
+        status, turn = None, None
         if agent.conn and agent.delivery == 'push':
             try:
                 reply = await agent.conn.request({'op': 'deliver', 'msg': message}, self.config.deliver_timeout)
                 if reply['op'] == 'error':
                     raise ProtocolError(reply.get('code') or 'inject_failed', reply.get('detail', ''))
-                status = 'delivered'
+                status, turn = 'delivered', reply.get('turn')
             except ProtocolError as error:
                 self.log('push_failed', id=message['id'], to=agent.id, code=error.code)
         if status is None:
@@ -621,8 +621,8 @@ class Spoke:
             status = 'stored' if agent.conn else 'stored_offline'
         self.store.remember(message, status)
         self.mark_message(agent)
-        self.log('delivered', id=message['id'], to=agent.id, status=status)
-        return {'id': message['id'], 'status': status}
+        self.log('delivered', id=message['id'], to=agent.id, status=status, **({'turn': turn} if turn else {}))
+        return {'id': message['id'], 'status': status, **({'turn': turn} if turn else {})}
 
     # ---- presence ---------------------------------------------------------------------------
     def presence(self):
@@ -681,7 +681,10 @@ class OutboxUplink:
 
     async def route(self, message):
         result = await self._submit('msg', message)
-        return {'id': message['id'], 'status': result.get('status', 'delivered') if result else 'queued'}
+        if not result:
+            return {'id': message['id'], 'status': 'queued'}
+        return {'id': message['id'], 'status': result.get('status', 'delivered'),
+                **({'turn': result['turn']} if result.get('turn') else {})}
 
     async def remove(self, target):
         """Ask the hub to remove a session that lives on another host."""

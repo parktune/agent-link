@@ -43,9 +43,12 @@ account: the key itself grants a shell.
   config.toml to let its sessions only reply to requests they received, or `"host"` for same-host only.
 - The hub tells each server which agents exist on the other hosts (ID, status, delivery mode; no
   folders or session IDs) so server sessions can address them by name.
-- Codex push passes the message to `codex queue --message=...` as one argument; for that moment it
-  is visible to other local accounts through the process list. Do not use push on hosts shared with
-  untrusted users.
+- Codex push starts a turn through the Codex app-server daemon when the daemon runs the session
+  (the message travels over the daemon's own socket). A request stops the turn that session was
+  running: any agent allowed to send it a request can interrupt its work, though not the commands
+  that turn had started. Otherwise the message is passed to `codex queue --message=...` as one
+  argument; for that moment it is visible to other local accounts through the process list. Do not
+  use push on hosts shared with untrusted users.
 - Mailbox files (`<repo>/hub`, `<repo>/spoke`) are 0600 in 0700 folders and git-ignored. They are
   not encrypted at rest.
 - Hub and daemon logs record metadata (id, from, to, size, time, status), never bodies.
